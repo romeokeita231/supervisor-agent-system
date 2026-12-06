@@ -1,0 +1,80 @@
+import type { CommandSpec, EvidenceRef } from "./diagnostic";
+import type { Autonomy, FilePath, IsoTimestamp, PatchId, RunId, TaskId } from "./ids";
+import type { ArtifactRef } from "./patch";
+import type { PolicyHit } from "./policy";
+import type { RunCounts, RunStatus, StopReason } from "./state";
+import type { TaskStatus, TaskStopReason } from "./task";
+import type { Verdict } from "./verdict";
+
+export interface EventBase {
+  seq: number;
+  runId: RunId;
+  at: IsoTimestamp;
+  usage?: EventUsage;
+}
+
+export interface EventUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  costUsd?: number;
+}
+
+export interface RunStartedEvent extends EventBase {
+  kind: "run.started";
+  autonomy: Autonomy;
+  repoRoot: string;
+  command: CommandSpec;
+  taskCount: number;
+}
+
+export interface TaskStartedEvent extends EventBase {
+  kind: "task.started";
+  taskId: TaskId;
+  attemptNo: number;
+  files: FilePath[];
+  targetErrorCount: number;
+}
+
+export interface VerdictEvent extends EventBase {
+  kind: "verdict.recorded";
+  taskId: TaskId;
+  attemptNo: number;
+  passed: boolean;
+  verdict: Verdict | null;
+  violations: PolicyHit[];
+  errorSummary: string;
+  changedFiles: FilePath[];
+  feedbackToWorker: string | null;
+  evidenceRefs: EvidenceRef[];
+}
+
+export interface TaskFinishedEvent extends EventBase {
+  kind: "task.finished";
+  taskId: TaskId;
+  status: TaskStatus;
+  attempts: number;
+  taskStopReason: TaskStopReason | null;
+  acceptedPatchIds: PatchId[];
+}
+
+export interface RunStoppedEvent extends EventBase {
+  kind: "run.stopped";
+  status: RunStatus;
+  stopReason: StopReason;
+  counts: RunCounts;
+  totalAttempts: number;
+  finalCheck: {
+    ran: boolean;
+    ok: boolean;
+    errorCount: number;
+  };
+  acceptedPatchIds: PatchId[];
+  artifact: ArtifactRef | null;
+}
+
+export type Event =
+  | RunStartedEvent
+  | TaskStartedEvent
+  | VerdictEvent
+  | TaskFinishedEvent
+  | RunStoppedEvent;
