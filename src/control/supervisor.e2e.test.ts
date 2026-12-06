@@ -193,6 +193,37 @@ describe("cli run: 端到端单任务闭环", () => {  it(
   );
 });
 
+describe("cli run: 需人介入", () => {
+  it(
+    "执行方 blocked：退出码 2、run.stopped 为 needs_human、任务原因 worker_blocked 且主仓库干净",
+    async () => {
+      const root = await createRepo();
+      const planPath = await writePlan([
+        {
+          taskId: "broken.ts",
+          attemptNo: 1,
+          response: { kind: "blocked", reason: "需要人确认接口契约" },
+        },
+      ]);
+
+      const code = await run(root, planPath);
+
+      expect(code).toBe(2);
+      expect(git(root, ["status", "--porcelain"]).trim()).toBe("");
+
+      const events = await readEvents(root);
+      expect(events.at(-1)).toMatchObject({
+        kind: "run.stopped",
+        status: "needs_human",
+        stopReason: "queue_empty",
+      });
+      const finished = events.find((event) => event.kind === "task.finished");
+      expect(finished).toMatchObject({ status: "needs_human", taskStopReason: "worker_blocked" });
+    },
+    120_000,
+  );
+});
+
 function tscOutput(cwd: string): string {
   const result = spawnSync(process.execPath, [tscBin, "--noEmit"], {
     cwd,
