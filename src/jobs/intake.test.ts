@@ -113,7 +113,7 @@ describe("runIntake", () => {
   });
 
   it("绝对路径转成相对 POSIX 路径", async () => {
-    const absolute = `${cwd}\\src\\a.ts`;
+    const absolute = join(cwd, "src", "a.ts");
     const stdout = `${absolute}(1,1): error TS2322: boom`;
 
     const result = await runIntake({ runner: new FakeRunner(ok(stdout)) }, request());
