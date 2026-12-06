@@ -195,6 +195,7 @@ export async function runSupervisor(
   }
 
   let infrastructureError: string | null = null;
+  let budgetExhausted = false;
 
   for (const plan of plans) {
     const task = state.tasks[plan.taskId]!;
@@ -378,6 +379,14 @@ export async function runSupervisor(
         task.status = "failed";
         task.taskStopReason = "max_attempts";
         finished = true;
+      } else if (
+        state.totalAttempts >=
+        plans.length * deps.config.globalAttemptMultiplier
+      ) {
+        task.status = "failed";
+        task.taskStopReason = "global_attempt_cap";
+        budgetExhausted = true;
+        finished = true;
       } else {
         feedback = failureMessages;
       }
@@ -408,13 +417,13 @@ export async function runSupervisor(
 
     state.currentTaskId = null;
 
-    if (infrastructureError !== null) {
+    if (infrastructureError !== null || budgetExhausted) {
       break;
     }
   }
 
   let finalCheck = { ran: false, ok: true, errorCount: 0 };
-  if (infrastructureError === null) {
+  if (infrastructureError === null && !budgetExhausted) {
     const normalized = await deps.workspace.resetToAccepted(handle);
     if (!normalized.ok) {
       infrastructureError = `workspace.resetToAccepted(final): ${normalized.error.message}`;
@@ -461,8 +470,11 @@ export async function runSupervisor(
     status = "succeeded";
   }
 
-  const stopReason: StopReason =
-    infrastructureError !== null ? "infrastructure_error" : "queue_empty";
+  const stopReason: StopReason = budgetExhausted
+    ? "attempt_budget_exhausted"
+    : infrastructureError !== null
+      ? "infrastructure_error"
+      : "queue_empty";
   const acceptedPatchIds = state.taskOrder.flatMap(
     (taskId) => state.tasks[taskId]!.acceptedPatchIds,
   );
