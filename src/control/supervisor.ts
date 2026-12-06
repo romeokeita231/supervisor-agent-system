@@ -25,6 +25,7 @@ export interface SupervisorConfig {
   command: CommandSpec;
   maxAttemptsPerTask: number;
   maxConsecutiveSameError: number;
+  /** M3 预算启用前不参与判断：M1 的尝试上限恒等于任务数 × 本值，永远先被单任务上限截断。 */
   globalAttemptMultiplier: number;
 }
 
@@ -195,7 +196,6 @@ export async function runSupervisor(
   }
 
   let infrastructureError: string | null = null;
-  let budgetExhausted = false;
 
   for (const plan of plans) {
     const task = state.tasks[plan.taskId]!;
@@ -369,14 +369,6 @@ export async function runSupervisor(
         task.status = "failed";
         task.taskStopReason = "max_attempts";
         finished = true;
-      } else if (
-        state.totalAttempts >=
-        plans.length * deps.config.globalAttemptMultiplier
-      ) {
-        task.status = "failed";
-        task.taskStopReason = "global_attempt_cap";
-        budgetExhausted = true;
-        finished = true;
       } else {
         feedback = failureMessages;
       }
@@ -407,13 +399,13 @@ export async function runSupervisor(
 
     state.currentTaskId = null;
 
-    if (infrastructureError !== null || budgetExhausted) {
+    if (infrastructureError !== null) {
       break;
     }
   }
 
   let finalCheck = { ran: false, ok: true, errorCount: 0 };
-  if (infrastructureError === null && !budgetExhausted) {
+  if (infrastructureError === null) {
     const normalized = await deps.workspace.resetToAccepted(handle);
     if (!normalized.ok) {
       infrastructureError = `workspace.resetToAccepted(final): ${normalized.error.message}`;
@@ -460,11 +452,8 @@ export async function runSupervisor(
     status = "succeeded";
   }
 
-  const stopReason: StopReason = budgetExhausted
-    ? "attempt_budget_exhausted"
-    : infrastructureError !== null
-      ? "infrastructure_error"
-      : "queue_empty";
+  const stopReason: StopReason =
+    infrastructureError !== null ? "infrastructure_error" : "queue_empty";
   const acceptedPatchIds = state.taskOrder.flatMap(
     (taskId) => state.tasks[taskId]!.acceptedPatchIds,
   );

@@ -903,7 +903,7 @@ describe("supervisor: 基础设施错误", () => {
 });
 
 describe("supervisor: 全局尝试预算", () => {
-  it("尝试总数达任务数×倍数时当前任务 failed/global_attempt_cap，run 停机 attempt_budget_exhausted，后续任务 pending 且跳过终检", async () => {
+  it("默认配置下预算耗尽分支不可达：全部任务各自满 3 次后按 max_attempts 收尾", async () => {
     const store = new FakeStore();
     const files = ["src/a.ts", "src/b.ts"];
     const worker = new FakeWorker((req) => patchFor(req.taskId));
@@ -918,65 +918,24 @@ describe("supervisor: 全局尝试预算", () => {
         runner: baselineRunner(files),
         worker,
         verifier,
-        config: { ...config(), globalAttemptMultiplier: 1 },
       }),
       input(),
     );
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(result.value.status).toBe("failed");
-    expect(result.value.stopReason).toBe("attempt_budget_exhausted");
-    expect(result.value.counts).toEqual({ succeeded: 0, failed: 1, needsHuman: 0, pending: 1 });
+    expect(result.value.stopReason).toBe("queue_empty");
+    expect(result.value.counts).toEqual({ succeeded: 0, failed: 2, needsHuman: 0, pending: 0 });
 
-    expect(worker.requests.map((req) => req.taskId)).toEqual(["src/a.ts", "src/a.ts"]);
-    expect(taskFinishedEvents(store)).toHaveLength(1);
-    expect(taskFinishedEvents(store)[0]).toMatchObject({
-      taskId: "src/a.ts",
+    expect(taskFinishedEvents(store)).toMatchObject([
+      { taskId: "src/a.ts", status: "failed", taskStopReason: "max_attempts", attempts: 3 },
+      { taskId: "src/b.ts", status: "failed", taskStopReason: "max_attempts", attempts: 3 },
+    ]);
+    expect(runStoppedEvent(store)).toMatchObject({
       status: "failed",
-      taskStopReason: "global_attempt_cap",
-      attempts: 2,
+      stopReason: "queue_empty",
+      totalAttempts: 6,
     });
-
-    const stopped = runStoppedEvent(store);
-    expect(stopped).toMatchObject({
-      status: "failed",
-      stopReason: "attempt_budget_exhausted",
-      totalAttempts: 2,
-      finalCheck: { ran: false, ok: true, errorCount: 0 },
-    });
-    expect(store.current.tasks["src/b.ts"]?.status).toBe("pending");
-  });
-
-  it("预算耗尽时已有 needs_human 则 run 判 needs_human", async () => {
-    const store = new FakeStore();
-    const files = ["src/a.ts", "src/b.ts", "src/c.ts"];
-    const worker = new FakeWorker((req) =>
-      req.taskId === "src/a.ts" ? { kind: "blocked", reason: "需要人确认" } : patchFor(req.taskId),
-    );
-    const codes = ["TS2322", "TS2345"];
-    const verifier = new FakeVerifier((req, index) =>
-      failTaskVerdict(req, [remainingFor(req.taskId, codes[index % 2]!)]),
-    );
-
-    const result = await runSupervisor(
-      deps({
-        stateStore: store,
-        runner: baselineRunner(files),
-        worker,
-        verifier,
-        config: { ...config(), globalAttemptMultiplier: 1 },
-      }),
-      input(),
-    );
-
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    expect(result.value.status).toBe("needs_human");
-    expect(result.value.stopReason).toBe("attempt_budget_exhausted");
-    expect(result.value.counts).toEqual({ succeeded: 0, failed: 1, needsHuman: 1, pending: 1 });
-    expect(store.current.tasks["src/c.ts"]?.status).toBe("pending");
-    expect(runStoppedEvent(store)?.finalCheck.ran).toBe(false);
   });
 });
 
