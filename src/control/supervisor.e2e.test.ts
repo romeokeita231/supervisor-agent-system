@@ -31,7 +31,7 @@ afterEach(async () => {
   await Promise.all(created.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
-async function createRepo(): Promise<string> {
+async function createRepo(ignoreArtifacts = true): Promise<string> {
   const root = await tempDir("supervisor-e2e-");
   git(root, ["init", "-q"]);
   git(root, ["config", "user.name", "Supervisor E2E"]);
@@ -58,7 +58,9 @@ async function createRepo(): Promise<string> {
     "utf8",
   );
   await writeFile(join(root, "broken.ts"), 'export const a: number = "not a number";\n', "utf8");
-  await writeFile(join(root, ".gitignore"), ".supervisor/\n", "utf8");
+  if (ignoreArtifacts) {
+    await writeFile(join(root, ".gitignore"), ".supervisor/\n", "utf8");
+  }
   git(root, ["add", "-A"]);
   git(root, ["commit", "-qm", "initial"]);
   return root;
@@ -154,6 +156,35 @@ describe("cli run: 端到端单任务闭环", () => {  it(
         expect(events[index]?.seq).toBe(index + 1);
       }
       expect(events.at(-1)).toMatchObject({ status: "succeeded", stopReason: "queue_empty" });
+    },
+    120_000,
+  );
+
+  it(
+    "目标仓库未预置 .gitignore：运行后主工作区干净，产物分支只含目标文件",
+    async () => {
+      const root = await createRepo(false);
+      const baseCommit = git(root, ["rev-parse", "HEAD"]).trim();
+      const planPath = await writePlan([
+        {
+          taskId: "broken.ts",
+          attemptNo: 1,
+          response: { kind: "patch", diff: FIX_DIFF, changedFiles: ["broken.ts"] },
+        },
+      ]);
+
+      const code = await run(root, planPath);
+
+      expect(code).toBe(0);
+      expect(git(root, ["status", "--porcelain"]).trim()).toBe("");
+
+      const events = await readEvents(root);
+      const branch = `supervisor/${eventRunId(events)}`;
+      const changed = git(root, ["diff", "--name-only", baseCommit, branch])
+        .trim()
+        .split(/\r?\n/)
+        .filter(Boolean);
+      expect(changed).toEqual(["broken.ts"]);
     },
     120_000,
   );

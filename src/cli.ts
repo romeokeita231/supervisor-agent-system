@@ -1,6 +1,7 @@
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { appendFile, mkdir, readFile } from "node:fs/promises";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { CommandSpec } from "./contracts/diagnostic";
 import type { Autonomy } from "./contracts/ids";
@@ -31,6 +32,39 @@ export interface CliOptions {
 }
 
 const DEFAULT_TIMEOUT_MS = 120_000;
+
+function gitCommonDir(repoRoot: string): Promise<string | null> {
+  return new Promise((settle) => {
+    execFile(
+      "git",
+      ["-C", repoRoot, "rev-parse", "--git-common-dir"],
+      { windowsHide: true },
+      (error, stdout) => {
+        if (error) {
+          settle(null);
+          return;
+        }
+        settle(stdout.trim() || null);
+      },
+    );
+  });
+}
+
+async function ensureArtifactsIgnored(repoRoot: string): Promise<void> {
+  const commonDir = await gitCommonDir(repoRoot);
+  if (commonDir === null) return;
+  const absoluteDir = isAbsolute(commonDir) ? commonDir : resolve(repoRoot, commonDir);
+  const excludePath = join(absoluteDir, "info", "exclude");
+  try {
+    const existing = await readFile(excludePath, "utf8").catch(() => "");
+    if (existing.split(/\r?\n/).some((line) => line.trim() === ".supervisor/")) return;
+    await mkdir(dirname(excludePath), { recursive: true });
+    const prefix = existing === "" || existing.endsWith("\n") ? "" : "\n";
+    await appendFile(excludePath, `${prefix}.supervisor/\n`, "utf8");
+  } catch {
+    // 排除规则是尽力而为：写入失败不影响主流程
+  }
+}
 
 function splitCommandLine(input: string): string[] {
   const tokens: string[] = [];
@@ -223,6 +257,8 @@ async function runCommand(argv: string[]): Promise<number> {
     return 2;
   }
 
+  await ensureArtifactsIgnored(options.repoRoot);
+
   const workerName = options.worker ?? "scripted";
   let worker: WorkerPort;
 
@@ -318,6 +354,8 @@ export async function main(argv: string[]): Promise<number> {
     process.stderr.write(`参数错误: ${error instanceof Error ? error.message : String(error)}\n`);
     return 2;
   }
+
+  await ensureArtifactsIgnored(options.repoRoot);
 
   const intake = await runIntake(
     { runner: createNodeCommandRunner() },
