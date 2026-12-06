@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { AcceptedPatch, ArtifactRef, Patch } from "../contracts/patch";
-import type { WorkspaceError, WorkspaceHandle, WorkspacePort } from "../contracts/ports";
+import type { WorkspaceError, WorkspacePort } from "../contracts/ports";
 import type { Result } from "../contracts/result";
 
 interface GitOutput {

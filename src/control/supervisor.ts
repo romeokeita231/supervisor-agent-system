@@ -222,7 +222,6 @@ export async function runSupervisor(
         infrastructureError = "无法写入 task.started 事件";
         task.status = "needs_human";
         task.taskStopReason = "infrastructure_error";
-        finished = true;
         break;
       }
 
@@ -231,7 +230,6 @@ export async function runSupervisor(
         infrastructureError = `workspace.resetToAccepted: ${reset.error.message}`;
         task.status = "needs_human";
         task.taskStopReason = "infrastructure_error";
-        finished = true;
         break;
       }
 
@@ -246,15 +244,12 @@ export async function runSupervisor(
         infrastructureError = `worker.propose: ${proposed.error.message}`;
         task.status = "needs_human";
         task.taskStopReason = "infrastructure_error";
-        finished = true;
         break;
       }
 
       if (proposed.value.kind === "blocked") {
-        feedback = [proposed.value.reason];
         task.status = "needs_human";
         task.taskStopReason = "worker_blocked";
-        finished = true;
         break;
       }
 
@@ -272,7 +267,6 @@ export async function runSupervisor(
         infrastructureError = `workspace.applyPatch: ${applied.error.message}`;
         task.status = "needs_human";
         task.taskStopReason = "infrastructure_error";
-        finished = true;
         break;
       }
 
@@ -281,7 +275,6 @@ export async function runSupervisor(
         infrastructureError = `guard.check: ${guarded.error.message}`;
         task.status = "needs_human";
         task.taskStopReason = "infrastructure_error";
-        finished = true;
         break;
       }
 
@@ -308,7 +301,6 @@ export async function runSupervisor(
           infrastructureError = `verifier.verify: ${verified.error.message}`;
           task.status = "needs_human";
           task.taskStopReason = "infrastructure_error";
-          finished = true;
           break;
         }
         violations = [];
@@ -338,7 +330,6 @@ export async function runSupervisor(
         infrastructureError = "无法写入 verdict.recorded 事件";
         task.status = "needs_human";
         task.taskStopReason = "infrastructure_error";
-        finished = true;
         break;
       }
 
@@ -348,13 +339,11 @@ export async function runSupervisor(
           infrastructureError = `workspace.acceptPatch: ${accepted.error.message}`;
           task.status = "needs_human";
           task.taskStopReason = "infrastructure_error";
-          finished = true;
           break;
         }
         task.acceptedPatchIds.push(patch.patchId);
         task.status = "succeeded";
         task.taskStopReason = null;
-        finished = true;
         break;
       }
 

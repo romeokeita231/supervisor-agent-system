@@ -22,5 +22,5 @@ Toolchain facts this repo's agents keep rediscovering. Read before running shell
 
 ## Validation
 
-- `npm run typecheck` and `npm test` are the only acceptance commands.
-- `npm test` on this machine takes about 40s and prints every test name; when only a pass/fail signal is needed, prefer `npx vitest run --reporter=dot`.
+- `npm run check` runs typecheck, lint, and tests; it is the only acceptance command.
+- `npm run test:ci` prints one dot per test instead of every test name; use it when only a pass/fail signal is needed.

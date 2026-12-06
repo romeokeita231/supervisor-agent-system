@@ -27,6 +27,7 @@ export interface Verifier {
   verify(req: VerifyRequest): Promise<Result<Verdict, VerifierError>>;
 }
 
+// eslint-disable-next-line no-control-regex -- 需要匹配 tsc 输出中的 ANSI 控制码
 const ANSI_PATTERN = /\u001b\[[0-?]*[ -/]*[@-~]/g;
 const SUSPICIOUS_DIAGNOSTIC_PATTERN = /error\s+TS\d+/i;
 

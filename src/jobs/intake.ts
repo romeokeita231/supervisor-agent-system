@@ -23,6 +23,7 @@ export type IntakeError =
   | { code: "command_unavailable"; message: string }
   | { code: "parse_failed"; message: string; evidenceRef: EvidenceRef };
 
+// eslint-disable-next-line no-control-regex -- 需要匹配 tsc 输出中的 ANSI 控制码
 const ANSI_PATTERN = /\u001b\[[0-?]*[ -/]*[@-~]/g;
 const DIAGNOSTIC_PATTERN = /^(.+?)\((\d+),(\d+)\):\s+error\s+(TS\d+):\s*(.*)$/;
 const SUSPICIOUS_DIAGNOSTIC_PATTERN = /error\s+TS\d+/i;

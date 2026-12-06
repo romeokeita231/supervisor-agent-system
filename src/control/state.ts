@@ -1,6 +1,5 @@
 import { appendFile, mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
-import type { Event } from "../contracts/event";
 import type { Result } from "../contracts/result";
 import type { RunState, StateStore, StateStoreError } from "../contracts/state";
 
