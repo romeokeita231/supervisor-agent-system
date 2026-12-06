@@ -34,6 +34,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 describe("cli baseline scan", () => {
@@ -74,4 +75,19 @@ describe("cli baseline scan", () => {
     },
     60_000,
   );
+});
+
+describe("cli run: 模型执行方装配", () => {
+  it("--worker model 缺少模型环境变量时退出码 2 并提示缺失变量", async () => {
+    vi.stubEnv("SUPERVISOR_MODEL_BASE_URL", "");
+    vi.stubEnv("SUPERVISOR_MODEL_API_KEY", "");
+    vi.stubEnv("SUPERVISOR_MODEL", "");
+
+    const code = await main(["run", "--repo", withErrors, "--worker", "model"]);
+
+    expect(code).toBe(2);
+    expect(stderr).toContain("SUPERVISOR_MODEL_BASE_URL");
+    expect(stderr).toContain("SUPERVISOR_MODEL_API_KEY");
+    expect(stderr).toContain("SUPERVISOR_MODEL");
+  });
 });

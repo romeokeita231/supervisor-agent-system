@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { CommandSpec } from "./contracts/diagnostic";
 import type { Autonomy } from "./contracts/ids";
 import type { Policy } from "./contracts/policy";
-import type { CommandRunner, CommandError, CommandResult } from "./contracts/ports";
+import type { CommandRunner, CommandError, CommandResult, WorkerPort } from "./contracts/ports";
 import type { Result } from "./contracts/result";
 import type { RunState } from "./contracts/state";
 import { createGuard } from "./control/guard";
@@ -14,6 +14,7 @@ import { createMemoryStateStore } from "./control/state";
 import { runSupervisor } from "./control/supervisor";
 import { createVerifierMech } from "./control/verifier-mech";
 import { createGitWorkspace } from "./execution/workspace";
+import { createModelWorkerFromEnv, missingModelEnvKeys } from "./execution/worker-model";
 import {
   createScriptedWorker,
   parseScriptedPlan,
@@ -270,32 +271,44 @@ async function runCommand(argv: string[]): Promise<number> {
     return 2;
   }
 
-  if (options.worker !== "scripted") {
-    process.stderr.write("本 ticket 仅支持 --worker scripted\n");
-    return 2;
-  }
-  if (options.planPath === undefined) {
-    process.stderr.write("缺少 --plan <json 文件>\n");
-    return 2;
-  }
+  const workerName = options.worker ?? "scripted";
+  let worker: WorkerPort;
 
-  let planText: string;
-  try {
-    planText = await readFile(options.planPath, "utf8");
-  } catch (error) {
-    process.stderr.write(
-      `plan 文件读取失败: ${error instanceof Error ? error.message : String(error)}\n`,
-    );
-    return 2;
-  }
+  if (workerName === "model") {
+    const missing = missingModelEnvKeys(process.env);
+    if (missing.length > 0) {
+      process.stderr.write(`缺少模型配置环境变量: ${missing.join(", ")}\n`);
+      return 2;
+    }
+    worker = createModelWorkerFromEnv(process.env);
+  } else if (workerName === "scripted") {
+    if (options.planPath === undefined) {
+      process.stderr.write("缺少 --plan <json 文件>\n");
+      return 2;
+    }
 
-  let workerPlan: ScriptedPlan;
-  try {
-    workerPlan = parseScriptedPlan(planText);
-  } catch (error) {
-    process.stderr.write(
-      `plan 文件解析失败: ${error instanceof Error ? error.message : String(error)}\n`,
-    );
+    let planText: string;
+    try {
+      planText = await readFile(options.planPath, "utf8");
+    } catch (error) {
+      process.stderr.write(
+        `plan 文件读取失败: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+      return 2;
+    }
+
+    let workerPlan: ScriptedPlan;
+    try {
+      workerPlan = parseScriptedPlan(planText);
+    } catch (error) {
+      process.stderr.write(
+        `plan 文件解析失败: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+      return 2;
+    }
+    worker = createScriptedWorker(workerPlan);
+  } else {
+    process.stderr.write(`未知执行方: ${workerName}（支持 scripted 或 model）\n`);
     return 2;
   }
 
@@ -305,7 +318,7 @@ async function runCommand(argv: string[]): Promise<number> {
     {
       stateStore: createMemoryStateStore(placeholderState(runId, options), options.eventLogPath),
       workspace: createGitWorkspace(),
-      worker: createScriptedWorker(workerPlan),
+      worker,
       runner,
       guard: createGuard(DIFF_POLICIES),
       verifier: createVerifierMech({ runner }),
