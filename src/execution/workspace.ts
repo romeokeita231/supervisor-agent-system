@@ -38,9 +38,14 @@ function sanitizeRunId(runId: string): string {
 
 async function writeTempPatch(diff: string): Promise<{ dir: string; file: string }> {
   const dir = await mkdtemp(join(tmpdir(), "supervisor-patch-"));
-  const file = join(dir, "patch.diff");
-  await writeFile(file, diff, "utf8");
-  return { dir, file };
+  try {
+    const file = join(dir, "patch.diff");
+    await writeFile(file, diff, "utf8");
+    return { dir, file };
+  } catch (error) {
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
+  }
 }
 
 export function createGitWorkspace(): WorkspacePort {
@@ -108,7 +113,15 @@ export function createGitWorkspace(): WorkspacePort {
     },
 
     async applyPatch(handle, patch: Patch) {
-      const patchFile = await writeTempPatch(patch.diff);
+      let patchFile: { dir: string; file: string };
+      try {
+        patchFile = await writeTempPatch(patch.diff);
+      } catch (error) {
+        return fail(
+          "apply_failed",
+          `无法准备临时补丁文件: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
       try {
         const applied = await runGit(handle.worktreeRoot, ["apply", patchFile.file]);
         if (!applied.ok) {

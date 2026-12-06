@@ -12,6 +12,7 @@ import type { Result } from "../contracts/result";
 import type { RunState, StateStore, StateStoreError } from "../contracts/state";
 import type { Verdict, VerdictReason } from "../contracts/verdict";
 import type { Guard, GuardRequest } from "./guard";
+import { createVerifierMech } from "./verifier-mech";
 import type { VerifyRequest, Verifier, VerifierError } from "./verifier-mech";
 import { runSupervisor, type SupervisorConfig, type SupervisorDeps } from "./supervisor";
 
@@ -445,6 +446,57 @@ describe("supervisor: 路由", () => {
     if (finished?.kind === "task.finished") {
       expect(finished.taskStopReason).toBe("out_of_scope_change");
       expect(finished.attempts).toBe(1);
+    }
+  });
+});
+
+describe("supervisor: 以 diff 为准的改动文件", () => {
+  it("worker 自报只改目标文件、diff 实际改动目标外文件时判 change_outside_target_files 且不验收", async () => {
+    const store = new FakeStore();
+    const workspace = new FakeWorkspace();
+    const diff = [
+      `diff --git a/${TASK_ID} b/${TASK_ID}`,
+      `--- a/${TASK_ID}`,
+      `+++ b/${TASK_ID}`,
+      "@@ -1 +1 @@",
+      '-export const a: number = "bad";',
+      "+export const a: number = 1;",
+      "diff --git a/src/other.ts b/src/other.ts",
+      "new file mode 100644",
+      "--- /dev/null",
+      "+++ b/src/other.ts",
+      "@@ -0,0 +1 @@",
+      "+export const other = 1;",
+    ].join("\n");
+    const worker = new FakeWorker(() => ({ kind: "patch", diff, changedFiles: [TASK_ID] }));
+    const verifier = createVerifierMech({ runner: new FakeRunner() });
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, workspace, worker, verifier }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("needs_human");
+    expect(workspace.acceptCalls).toBe(0);
+    expect(worker.requests).toHaveLength(1);
+
+    const recorded = store.events.find((event) => event.kind === "verdict.recorded");
+    expect(recorded).toMatchObject({
+      kind: "verdict.recorded",
+      changedFiles: [TASK_ID, "src/other.ts"],
+    });
+    if (recorded?.kind === "verdict.recorded") {
+      expect(recorded.verdict?.reasons.map((reason) => reason.code)).toContain(
+        "change_outside_target_files",
+      );
+    }
+
+    const finished = store.events.find((event) => event.kind === "task.finished");
+    if (finished?.kind === "task.finished") {
+      expect(finished.taskStopReason).toBe("out_of_scope_change");
+      expect(finished.acceptedPatchIds).toEqual([]);
     }
   });
 });

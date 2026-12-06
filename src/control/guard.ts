@@ -140,8 +140,7 @@ function basename(path: string): string {
 }
 
 function isTsconfig(path: string): boolean {
-  const name = basename(path);
-  return name.startsWith("tsconfig") && name.endsWith(".json");
+  return basename(path).startsWith("tsconfig");
 }
 
 function findAddedLine(files: ParsedFile[], predicate: (line: string) => boolean): ParsedFile | null {
@@ -224,6 +223,15 @@ const RULES: Record<string, DiffRule> = {
     },
   },
 };
+
+export function parseChangedFilesFromDiff(diff: string): FilePath[] | null {
+  const parsed = parseDiff(diff);
+  if (parsed === null) return null;
+  const files = parsed.files
+    .map((file) => file.newPath ?? file.oldPath)
+    .filter((path): path is FilePath => path !== null);
+  return [...new Set(files)];
+}
 
 export function createGuard(policies: Policy[]): Guard {
   return {
