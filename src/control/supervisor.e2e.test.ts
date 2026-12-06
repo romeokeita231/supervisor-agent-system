@@ -31,7 +31,7 @@ afterEach(async () => {
   await Promise.all(created.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
-async function createRepo(ignoreArtifacts = true): Promise<string> {
+async function createRepo(): Promise<string> {
   const root = await tempDir("supervisor-e2e-");
   git(root, ["init", "-q"]);
   git(root, ["config", "user.name", "Supervisor E2E"]);
@@ -58,12 +58,21 @@ async function createRepo(ignoreArtifacts = true): Promise<string> {
     "utf8",
   );
   await writeFile(join(root, "broken.ts"), 'export const a: number = "not a number";\n', "utf8");
-  if (ignoreArtifacts) {
-    await writeFile(join(root, ".gitignore"), ".supervisor/\n", "utf8");
-  }
   git(root, ["add", "-A"]);
   git(root, ["commit", "-qm", "initial"]);
   return root;
+}
+
+function statusPorcelain(root: string): string[] {
+  return git(root, ["status", "--porcelain"])
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+// 目标仓库未预置任何 ignore 规则：除产物目录外出现任何条目都算污染主工作区。
+function expectNoWorkspacePollution(root: string): void {
+  expect(statusPorcelain(root)).toEqual(["?? .supervisor/"]);
 }
 
 async function writePlan(responses: unknown[]): Promise<string> {
@@ -118,7 +127,7 @@ async function readEvents(root: string): Promise<Array<Record<string, unknown>>>
 }
 
 describe("cli run: 端到端单任务闭环", () => {  it(
-    "修复成功：退出码 0、产物分支可检出、主仓库干净、事件含五类且 seq 单调",
+    "修复成功：退出码 0、产物分支可检出、主工作区无源码污染、事件含五类且 seq 单调",
     async () => {
       const root = await createRepo();
       const planPath = await writePlan([
@@ -137,7 +146,7 @@ describe("cli run: 端到端单任务闭环", () => {  it(
       expect(branches).toContain("supervisor/");
       expect(branches.replace(/\s+/g, "")).toMatch(/^supervisor\//m);
 
-      expect(git(root, ["status", "--porcelain"]).trim()).toBe("");
+      expectNoWorkspacePollution(root);
 
       const events = await readEvents(root);
       const kinds = new Set(events.map((event) => event.kind));
@@ -161,9 +170,9 @@ describe("cli run: 端到端单任务闭环", () => {  it(
   );
 
   it(
-    "目标仓库未预置 .gitignore：运行后主工作区干净，产物分支只含目标文件",
+    "目标仓库未预置 .gitignore：运行后主工作区无源码污染，产物分支只含目标文件",
     async () => {
-      const root = await createRepo(false);
+      const root = await createRepo();
       const baseCommit = git(root, ["rev-parse", "HEAD"]).trim();
       const planPath = await writePlan([
         {
@@ -176,7 +185,7 @@ describe("cli run: 端到端单任务闭环", () => {  it(
       const code = await run(root, planPath);
 
       expect(code).toBe(0);
-      expect(git(root, ["status", "--porcelain"]).trim()).toBe("");
+      expectNoWorkspacePollution(root);
 
       const events = await readEvents(root);
       const branch = `supervisor/${eventRunId(events)}`;
@@ -209,7 +218,7 @@ describe("cli run: 端到端单任务闭环", () => {  it(
       const code = await run(root, planPath);
 
       expect(code).toBe(1);
-      expect(git(root, ["status", "--porcelain"]).trim()).toBe("");
+      expectNoWorkspacePollution(root);
 
       const events = await readEvents(root);
       const stopped = events.at(-1);
@@ -226,7 +235,7 @@ describe("cli run: 端到端单任务闭环", () => {  it(
 
 describe("cli run: 需人介入", () => {
   it(
-    "执行方 blocked：退出码 2、run.stopped 为 needs_human、任务原因 worker_blocked 且主仓库干净",
+    "执行方 blocked：退出码 2、run.stopped 为 needs_human、任务原因 worker_blocked 且主工作区无源码污染",
     async () => {
       const root = await createRepo();
       const planPath = await writePlan([
@@ -240,7 +249,7 @@ describe("cli run: 需人介入", () => {
       const code = await run(root, planPath);
 
       expect(code).toBe(2);
-      expect(git(root, ["status", "--porcelain"]).trim()).toBe("");
+      expectNoWorkspacePollution(root);
 
       const events = await readEvents(root);
       expect(events.at(-1)).toMatchObject({
@@ -292,7 +301,6 @@ async function createMultiRepo(): Promise<string> {
   );
   await writeFile(join(root, "broken-a.ts"), 'export const a: number = "not a number";\n', "utf8");
   await writeFile(join(root, "broken-b.ts"), 'export const b: number = "also not a number";\n', "utf8");
-  await writeFile(join(root, ".gitignore"), ".supervisor/\n", "utf8");
   git(root, ["add", "-A"]);
   git(root, ["commit", "-qm", "initial"]);
   return root;
@@ -338,7 +346,7 @@ function eventRunId(events: Array<Record<string, unknown>>): string {
 
 describe("cli run: 端到端多任务串行", () => {
   it(
-    "全部修复成功：退出码 0、产物分支可检出且 tsc 无诊断、仅改目标文件、主仓库干净",
+    "全部修复成功：退出码 0、产物分支可检出且 tsc 无诊断、仅改目标文件、主工作区无源码污染",
     async () => {
       const root = await createMultiRepo();
       const baseCommit = git(root, ["rev-parse", "HEAD"]).trim();
@@ -362,7 +370,7 @@ describe("cli run: 端到端多任务串行", () => {
 
       const code = await run(root, planPath);
       expect(code).toBe(0);
-      expect(git(root, ["status", "--porcelain"]).trim()).toBe("");
+      expectNoWorkspacePollution(root);
 
       const events = await readEvents(root);
       const kinds = new Set(events.map((event) => event.kind));
@@ -428,7 +436,7 @@ describe("cli run: 端到端多任务串行", () => {
 
       const code = await run(root, planPath);
       expect(code).toBe(1);
-      expect(git(root, ["status", "--porcelain"]).trim()).toBe("");
+      expectNoWorkspacePollution(root);
 
       const events = await readEvents(root);
       const stopped = events.at(-1);

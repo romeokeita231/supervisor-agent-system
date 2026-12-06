@@ -62,7 +62,6 @@ function config(): SupervisorConfig {
     command: command(),
     maxAttemptsPerTask: 3,
     maxConsecutiveSameError: 2,
-    globalAttemptMultiplier: 3,
   };
 }
 
@@ -902,8 +901,8 @@ describe("supervisor: 基础设施错误", () => {
   });
 });
 
-describe("supervisor: 全局尝试预算", () => {
-  it("默认配置下预算耗尽分支不可达：全部任务各自满 3 次后按 max_attempts 收尾", async () => {
+describe("supervisor: 放弃顺序", () => {
+  it("默认配置下每个任务各自满 3 次后按 max_attempts 收尾，run 以 queue_empty 正常停机", async () => {
     const store = new FakeStore();
     const files = ["src/a.ts", "src/b.ts"];
     const worker = new FakeWorker((req) => patchFor(req.taskId));

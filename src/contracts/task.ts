@@ -6,7 +6,6 @@ export type TaskStatus = "pending" | "running" | "succeeded" | "failed" | "needs
 export type TaskStopReason =
   | "max_attempts"
   | "same_error_twice"
-  | "global_attempt_cap"
   | "worker_blocked"
   | "out_of_scope_change"
   | "infrastructure_error";

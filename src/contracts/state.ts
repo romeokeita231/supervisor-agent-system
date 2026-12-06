@@ -6,10 +6,7 @@ import type { TaskPlan, TaskStatus, TaskStopReason } from "./task";
 
 export type RunStatus = "running" | "succeeded" | "failed" | "needs_human";
 
-export type StopReason =
-  | "queue_empty"
-  | "attempt_budget_exhausted"
-  | "infrastructure_error";
+export type StopReason = "queue_empty" | "infrastructure_error";
 
 export interface RunCounts {
   succeeded: number;

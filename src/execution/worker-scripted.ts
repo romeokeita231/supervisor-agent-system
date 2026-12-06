@@ -36,35 +36,48 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-export function parseScriptedPlan(raw: string): ScriptedPlan {
-  const parsed: unknown = JSON.parse(raw);
+export type ScriptedPlanError = { code: "invalid_plan"; message: string };
+
+function invalidPlan(message: string): Result<never, ScriptedPlanError> {
+  return { ok: false, error: { code: "invalid_plan", message } };
+}
+
+export function parseScriptedPlan(raw: string): Result<ScriptedPlan, ScriptedPlanError> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    return invalidPlan(`plan 不是合法 JSON: ${error instanceof Error ? error.message : String(error)}`);
+  }
   if (!isRecord(parsed) || !Array.isArray(parsed.responses)) {
-    throw new Error("plan 必须是 { \"responses\": [...] }");
+    return invalidPlan('plan 必须是 { "responses": [...] }');
   }
 
-  const responses: ScriptedResponse[] = parsed.responses.map((item: unknown) => {
+  const responses: ScriptedResponse[] = [];
+  for (const item of parsed.responses) {
     if (!isRecord(item) || typeof item.taskId !== "string" || typeof item.attemptNo !== "number") {
-      throw new Error("plan.responses 的每一项必须包含 taskId 与 attemptNo");
+      return invalidPlan("plan.responses 的每一项必须包含 taskId 与 attemptNo");
     }
     const response = item.response;
     if (!isRecord(response)) {
-      throw new Error(`任务 ${item.taskId} 的 response 缺失`);
+      return invalidPlan(`任务 ${item.taskId} 的 response 缺失`);
     }
     if (response.kind === "blocked") {
       if (typeof response.reason !== "string") {
-        throw new Error(`任务 ${item.taskId} 的 blocked 响应缺少 reason`);
+        return invalidPlan(`任务 ${item.taskId} 的 blocked 响应缺少 reason`);
       }
-      return {
+      responses.push({
         taskId: item.taskId,
         attemptNo: item.attemptNo,
         response: { kind: "blocked", reason: response.reason },
-      };
+      });
+      continue;
     }
     if (response.kind === "patch") {
       if (typeof response.diff !== "string" || !Array.isArray(response.changedFiles)) {
-        throw new Error(`任务 ${item.taskId} 的 patch 响应缺少 diff 或 changedFiles`);
+        return invalidPlan(`任务 ${item.taskId} 的 patch 响应缺少 diff 或 changedFiles`);
       }
-      return {
+      responses.push({
         taskId: item.taskId,
         attemptNo: item.attemptNo,
         response: {
@@ -74,10 +87,11 @@ export function parseScriptedPlan(raw: string): ScriptedPlan {
             (file: unknown): file is string => typeof file === "string",
           ),
         },
-      };
+      });
+      continue;
     }
-    throw new Error(`任务 ${item.taskId} 的 response.kind 必须是 patch 或 blocked`);
-  });
+    return invalidPlan(`任务 ${item.taskId} 的 response.kind 必须是 patch 或 blocked`);
+  }
 
-  return { responses };
+  return { ok: true, value: { responses } };
 }

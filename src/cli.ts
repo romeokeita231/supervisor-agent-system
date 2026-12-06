@@ -1,7 +1,6 @@
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFile, mkdir, readFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { readFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { CommandSpec } from "./contracts/diagnostic";
 import type { Autonomy } from "./contracts/ids";
@@ -15,11 +14,7 @@ import { createVerifierMech } from "./control/verifier-mech";
 import { createNodeCommandRunner } from "./execution/runner";
 import { createGitWorkspace } from "./execution/workspace";
 import { createModelWorkerFromEnv, missingModelEnvKeys } from "./execution/worker-model";
-import {
-  createScriptedWorker,
-  parseScriptedPlan,
-  type ScriptedPlan,
-} from "./execution/worker-scripted";
+import { createScriptedWorker, parseScriptedPlan } from "./execution/worker-scripted";
 import { groupByFile } from "./jobs/grouper";
 import { runIntake } from "./jobs/intake";
 
@@ -32,39 +27,6 @@ export interface CliOptions {
 }
 
 const DEFAULT_TIMEOUT_MS = 120_000;
-
-function gitCommonDir(repoRoot: string): Promise<string | null> {
-  return new Promise((settle) => {
-    execFile(
-      "git",
-      ["-C", repoRoot, "rev-parse", "--git-common-dir"],
-      { windowsHide: true },
-      (error, stdout) => {
-        if (error) {
-          settle(null);
-          return;
-        }
-        settle(stdout.trim() || null);
-      },
-    );
-  });
-}
-
-async function ensureArtifactsIgnored(repoRoot: string): Promise<void> {
-  const commonDir = await gitCommonDir(repoRoot);
-  if (commonDir === null) return;
-  const absoluteDir = isAbsolute(commonDir) ? commonDir : resolve(repoRoot, commonDir);
-  const excludePath = join(absoluteDir, "info", "exclude");
-  try {
-    const existing = await readFile(excludePath, "utf8").catch(() => "");
-    if (existing.split(/\r?\n/).some((line) => line.trim() === ".supervisor/")) return;
-    await mkdir(dirname(excludePath), { recursive: true });
-    const prefix = existing === "" || existing.endsWith("\n") ? "" : "\n";
-    await appendFile(excludePath, `${prefix}.supervisor/\n`, "utf8");
-  } catch {
-    // 排除规则是尽力而为：写入失败不影响主流程
-  }
-}
 
 function splitCommandLine(input: string): string[] {
   const tokens: string[] = [];
@@ -257,8 +219,6 @@ async function runCommand(argv: string[]): Promise<number> {
     return 2;
   }
 
-  await ensureArtifactsIgnored(options.repoRoot);
-
   const workerName = options.worker ?? "scripted";
   let worker: WorkerPort;
 
@@ -285,16 +245,12 @@ async function runCommand(argv: string[]): Promise<number> {
       return 2;
     }
 
-    let workerPlan: ScriptedPlan;
-    try {
-      workerPlan = parseScriptedPlan(planText);
-    } catch (error) {
-      process.stderr.write(
-        `plan 文件解析失败: ${error instanceof Error ? error.message : String(error)}\n`,
-      );
+    const parsedPlan = parseScriptedPlan(planText);
+    if (!parsedPlan.ok) {
+      process.stderr.write(`plan 文件解析失败: ${parsedPlan.error.message}\n`);
       return 2;
     }
-    worker = createScriptedWorker(workerPlan);
+    worker = createScriptedWorker(parsedPlan.value);
   } else {
     process.stderr.write(`未知执行方: ${workerName}（支持 scripted 或 model）\n`);
     return 2;
@@ -315,7 +271,6 @@ async function runCommand(argv: string[]): Promise<number> {
         command: options.command,
         maxAttemptsPerTask: 3,
         maxConsecutiveSameError: 2,
-        globalAttemptMultiplier: 3,
       },
     },
     { runId, repoRoot: options.repoRoot, baseRef: options.baseRef },
@@ -354,8 +309,6 @@ export async function main(argv: string[]): Promise<number> {
     process.stderr.write(`参数错误: ${error instanceof Error ? error.message : String(error)}\n`);
     return 2;
   }
-
-  await ensureArtifactsIgnored(options.repoRoot);
 
   const intake = await runIntake(
     { runner: createNodeCommandRunner() },

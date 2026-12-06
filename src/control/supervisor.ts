@@ -25,8 +25,6 @@ export interface SupervisorConfig {
   command: CommandSpec;
   maxAttemptsPerTask: number;
   maxConsecutiveSameError: number;
-  /** M3 预算启用前不参与判断：M1 的尝试上限恒等于任务数 × 本值，永远先被单任务上限截断。 */
-  globalAttemptMultiplier: number;
 }
 
 export interface SupervisorDeps {
