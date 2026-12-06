@@ -1,0 +1,77 @@
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { main } from "./cli";
+
+const require = createRequire(import.meta.url);
+const tscBin = require.resolve("typescript/bin/tsc");
+
+const withErrors = fileURLToPath(new URL("../test/fixtures/with-errors", import.meta.url));
+const clean = fileURLToPath(new URL("../test/fixtures/clean", import.meta.url));
+const missing = fileURLToPath(new URL("../test/fixtures/does-not-exist", import.meta.url));
+
+const tscCommand = `${quote(process.execPath)} ${quote(tscBin)} --noEmit`;
+
+function quote(value: string): string {
+  return `"${value}"`;
+}
+
+let stdout: string;
+let stderr: string;
+
+beforeEach(() => {
+  stdout = "";
+  stderr = "";
+  vi.spyOn(process.stdout, "write").mockImplementation((chunk: string | Uint8Array) => {
+    stdout += String(chunk);
+    return true;
+  });
+  vi.spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => {
+    stderr += String(chunk);
+    return true;
+  });
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("cli baseline scan", () => {
+  it(
+    "对含类型错误的 fixture 输出诊断总数、文件数与按路径排序的任务清单，退出码 1",
+    async () => {
+      const code = await main(["--repo", withErrors, "--command", tscCommand]);
+
+      expect(code).toBe(1);
+      expect(stdout).toContain("诊断总数: 2");
+      expect(stdout).toContain("涉及文件数: 2");
+      expect(stdout).toContain("broken-a.ts");
+      expect(stdout).toContain("broken-b.ts");
+      expect(stdout.indexOf("broken-a.ts")).toBeLessThan(stdout.indexOf("broken-b.ts"));
+    },
+    60_000,
+  );
+
+  it(
+    "对无类型错误的 fixture 输出无需处理，退出码 0",
+    async () => {
+      const code = await main(["--repo", clean, "--command", tscCommand]);
+
+      expect(code).toBe(0);
+      expect(stdout).toContain("诊断总数: 0");
+      expect(stdout).toContain("无需处理");
+    },
+    60_000,
+  );
+
+  it(
+    "命令无法在目标目录运行时报致命错误，退出码 2",
+    async () => {
+      const code = await main(["--repo", missing, "--command", tscCommand]);
+
+      expect(code).toBe(2);
+      expect(stderr).toContain("command_unavailable");
+    },
+    60_000,
+  );
+});
