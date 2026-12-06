@@ -85,8 +85,17 @@ class FakeStore implements StateStore {
 }
 
 class FakeRunner implements CommandRunner {
-  async run(_spec: CommandSpec): Promise<Result<CommandResult, CommandError>> {
-    return { ok: true, value: { exitCode: 1, stdout: BASELINE_OUTPUT, stderr: "" } };
+  constructor(
+    private readonly respond: (
+      spec: CommandSpec,
+    ) => Result<CommandResult, CommandError> = (spec) =>
+      spec.cwd === repoRoot
+        ? { ok: true, value: { exitCode: 1, stdout: BASELINE_OUTPUT, stderr: "" } }
+        : { ok: true, value: { exitCode: 0, stdout: "", stderr: "" } },
+  ) {}
+
+  async run(spec: CommandSpec): Promise<Result<CommandResult, CommandError>> {
+    return this.respond(spec);
   }
 }
 
@@ -291,7 +300,7 @@ describe("supervisor: 失败带反馈重试", () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.value.status).toBe("succeeded");
-    expect(workspace.resetCalls).toBe(2);
+    expect(workspace.resetCalls).toBe(3);
     expect(worker.requests).toHaveLength(2);
     expect(worker.requests[0]!.feedback).toEqual([]);
     expect(worker.requests[1]!.feedback.join(" ")).toContain("target_diagnostic_remaining");
@@ -439,4 +448,284 @@ describe("supervisor: 路由", () => {
     }
   });
 });
+
+function baselineFor(files: string[]): string {
+  return `${files
+    .map(
+      (file, index) =>
+        `${file}(1,${10 + index}): error TS2322: Type 'string' is not assignable to type 'number'.`,
+    )
+    .join("\n")}\n`;
+}
+
+function patchFor(taskId: string, content = "export const a: number = 1;"): WorkerResponse {
+  const diff = [
+    `diff --git a/${taskId} b/${taskId}`,
+    `--- a/${taskId}`,
+    `+++ b/${taskId}`,
+    "@@ -1 +1 @@",
+    '-export const a: number = "bad";',
+    `+${content}`,
+    "",
+  ].join("\n");
+  return { kind: "patch", diff, changedFiles: [taskId] };
+}
+
+function remainingFor(taskId: string, code: string): VerdictReason {
+  return {
+    code: "target_diagnostic_remaining",
+    detail: `残留目标错误: ${taskId}:${code}`,
+  };
+}
+
+function taskVerdict(
+  taskId: string,
+  attemptNo: number,
+  outcome: "pass" | "fail",
+  reasons: VerdictReason[] = [],
+): Verdict {
+  return {
+    layer: "mec",
+    outcome,
+    taskId,
+    attemptNo,
+    patchId: "sha256:placeholder",
+    reasons,
+    evidenceRefs: [{ kind: "diff", path: "sha256:placeholder" }],
+    at: "2026-01-01T00:00:00.000Z",
+  };
+}
+
+function passTaskVerdict(req: VerifyRequest): Result<Verdict, VerifierError> {
+  return { ok: true, value: taskVerdict(req.taskId, req.attemptNo, "pass") };
+}
+
+function failTaskVerdict(
+  req: VerifyRequest,
+  reasons: VerdictReason[],
+): Result<Verdict, VerifierError> {
+  return { ok: true, value: taskVerdict(req.taskId, req.attemptNo, "fail", reasons) };
+}
+
+function baselineRunner(files: string[]): FakeRunner {
+  return new FakeRunner((spec) =>
+    spec.cwd === repoRoot
+      ? { ok: true, value: { exitCode: 1, stdout: baselineFor(files), stderr: "" } }
+      : { ok: true, value: { exitCode: 0, stdout: "", stderr: "" } },
+  );
+}
+
+type TaskStartedEvent = Extract<Event, { kind: "task.started" }>;
+type TaskFinishedEvent = Extract<Event, { kind: "task.finished" }>;
+type RunStoppedEvent = Extract<Event, { kind: "run.stopped" }>;
+
+function taskStartedEvents(store: FakeStore): TaskStartedEvent[] {
+  return store.events.filter((event): event is TaskStartedEvent => event.kind === "task.started");
+}
+
+function taskFinishedEvents(store: FakeStore): TaskFinishedEvent[] {
+  return store.events.filter(
+    (event): event is TaskFinishedEvent => event.kind === "task.finished",
+  );
+}
+
+function runStoppedEvent(store: FakeStore): RunStoppedEvent | undefined {
+  return store.events.find((event): event is RunStoppedEvent => event.kind === "run.stopped");
+}
+
+describe("supervisor: 多任务串行", () => {
+  it("按 taskOrder 顺序逐个处理三个任务，每个任务首轮通过", async () => {
+    const store = new FakeStore();
+    const files = ["src/a.ts", "src/b.ts", "src/c.ts"];
+    const runner = baselineRunner(files);
+    const worker = new FakeWorker((req) => patchFor(req.taskId));
+    const verifier = new FakeVerifier(passTaskVerdict);
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, runner, worker, verifier }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("succeeded");
+    expect(result.value.counts).toEqual({ succeeded: 3, failed: 0, needsHuman: 0, pending: 0 });
+
+    expect(worker.requests.map((req) => req.taskId)).toEqual(files);
+    expect(taskStartedEvents(store).map((event) => event.taskId)).toEqual(files);
+    expect(taskFinishedEvents(store).map((event) => event.taskId)).toEqual(files);
+    expect(store.events.map((event) => event.seq)).toEqual(
+      store.events.map((_, index) => index + 1),
+    );
+
+    const stopped = runStoppedEvent(store);
+    expect(stopped?.status).toBe("succeeded");
+    expect(stopped?.stopReason).toBe("queue_empty");
+    expect(stopped?.finalCheck).toEqual({ ran: true, ok: true, errorCount: 0 });
+  });
+
+  it("中间任务失败不阻塞后续任务，后续任务成功且已验收补丁保留", async () => {
+    const store = new FakeStore();
+    const files = ["src/a.ts", "src/b.ts", "src/c.ts"];
+    const runner = baselineRunner(files);
+    const worker = new FakeWorker((req) => patchFor(req.taskId));
+    const verifier = new FakeVerifier((req) =>
+      req.taskId === "src/b.ts"
+        ? failTaskVerdict(req, [remainingFor(req.taskId, "TS2322")])
+        : passTaskVerdict(req),
+    );
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, runner, worker, verifier }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("failed");
+    expect(result.value.counts).toEqual({ succeeded: 2, failed: 1, needsHuman: 0, pending: 0 });
+
+    // src/b.ts 同错连续两次放弃，但 src/c.ts 仍被执行。
+    expect(worker.requests.map((req) => req.taskId)).toEqual([
+      "src/a.ts",
+      "src/b.ts",
+      "src/b.ts",
+      "src/c.ts",
+    ]);
+    expect(taskFinishedEvents(store).map((event) => [event.taskId, event.status])).toEqual([
+      ["src/a.ts", "succeeded"],
+      ["src/b.ts", "failed"],
+      ["src/c.ts", "succeeded"],
+    ]);
+
+    const stopped = runStoppedEvent(store);
+    expect(stopped?.status).toBe("failed");
+    expect(stopped?.stopReason).toBe("queue_empty");
+    expect(stopped?.acceptedPatchIds).toHaveLength(2);
+  });
+});
+
+describe("supervisor: 终检兜底", () => {
+  it("残留诊断使 run 判 failed，finalCheck.ok=false 且 stopReason 仍 queue_empty", async () => {
+    const store = new FakeStore();
+    const runner = new FakeRunner((spec) =>
+      spec.cwd === repoRoot
+        ? { ok: true, value: { exitCode: 1, stdout: BASELINE_OUTPUT, stderr: "" } }
+        : {
+            ok: true,
+            value: {
+              exitCode: 1,
+              stdout:
+                "src/a.ts(1,10): error TS2322: Type 'string' is not assignable to type 'number'.\n" +
+                "src/a.ts(5,3): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'.\n",
+              stderr: "",
+            },
+          },
+    );
+    const verifier = new FakeVerifier(passVerdict);
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, runner, verifier }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("failed");
+    expect(result.value.stopReason).toBe("queue_empty");
+    expect(result.value.counts.succeeded).toBe(1);
+
+    const stopped = runStoppedEvent(store);
+    expect(stopped?.finalCheck).toEqual({ ran: true, ok: false, errorCount: 2 });
+    expect(stopped?.status).toBe("failed");
+  });
+
+  it("终检 runner 故障时 needs_human + infrastructure_error", async () => {
+    const store = new FakeStore();
+    const runner = new FakeRunner((spec) =>
+      spec.cwd === repoRoot
+        ? { ok: true, value: { exitCode: 1, stdout: BASELINE_OUTPUT, stderr: "" } }
+        : { ok: false, error: { code: "spawn_failed", message: "tsc 起不来" } },
+    );
+    const verifier = new FakeVerifier(passVerdict);
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, runner, verifier }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("needs_human");
+    expect(result.value.stopReason).toBe("infrastructure_error");
+
+    const stopped = runStoppedEvent(store);
+    expect(stopped?.status).toBe("needs_human");
+    expect(stopped?.stopReason).toBe("infrastructure_error");
+    expect(stopped?.finalCheck.ran).toBe(false);
+  });
+});
+
+describe("supervisor: 聚合优先级", () => {
+  it("needs_human 与 failed 并存时取 needs_human", async () => {
+    const files = ["src/a.ts", "src/b.ts"];
+    const worker = new FakeWorker((req) =>
+      req.taskId === "src/a.ts" ? { kind: "blocked", reason: "需要人确认" } : patchFor(req.taskId),
+    );
+    const verifier = new FakeVerifier((req) =>
+      req.taskId === "src/b.ts"
+        ? failTaskVerdict(req, [remainingFor(req.taskId, "TS2322")])
+        : passTaskVerdict(req),
+    );
+
+    const result = await runSupervisor(
+      deps({ stateStore: new FakeStore(), runner: baselineRunner(files), worker, verifier }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("needs_human");
+    expect(result.value.counts).toEqual({ succeeded: 0, failed: 1, needsHuman: 1, pending: 0 });
+  });
+
+  it("needs_human 与 succeeded 并存时取 needs_human", async () => {
+    const files = ["src/a.ts", "src/b.ts"];
+    const worker = new FakeWorker((req) =>
+      req.taskId === "src/a.ts" ? { kind: "blocked", reason: "需要人确认" } : patchFor(req.taskId),
+    );
+    const verifier = new FakeVerifier(passTaskVerdict);
+
+    const result = await runSupervisor(
+      deps({ stateStore: new FakeStore(), runner: baselineRunner(files), worker, verifier }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("needs_human");
+    expect(result.value.counts).toEqual({ succeeded: 1, failed: 0, needsHuman: 1, pending: 0 });
+  });
+
+  it("failed 与 succeeded 并存时取 failed", async () => {
+    const files = ["src/a.ts", "src/b.ts"];
+    const worker = new FakeWorker((req) => patchFor(req.taskId));
+    const verifier = new FakeVerifier((req) =>
+      req.taskId === "src/a.ts"
+        ? failTaskVerdict(req, [remainingFor(req.taskId, "TS2322")])
+        : passTaskVerdict(req),
+    );
+
+    const result = await runSupervisor(
+      deps({ stateStore: new FakeStore(), runner: baselineRunner(files), worker, verifier }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("failed");
+    expect(result.value.counts).toEqual({ succeeded: 1, failed: 1, needsHuman: 0, pending: 0 });
+  });
+});
+
 

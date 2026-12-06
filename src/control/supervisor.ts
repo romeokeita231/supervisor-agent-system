@@ -16,7 +16,7 @@ import type {
 } from "../contracts/state";
 import type { Verdict } from "../contracts/verdict";
 import { groupByFile } from "../jobs/grouper";
-import { runIntake } from "../jobs/intake";
+import { parseIntakeOutput, runIntake } from "../jobs/intake";
 import type { Guard } from "./guard";
 import type { Verifier } from "./verifier-mech";
 
@@ -413,6 +413,32 @@ export async function runSupervisor(
     }
   }
 
+  let finalCheck = { ran: false, ok: true, errorCount: 0 };
+  if (infrastructureError === null) {
+    const normalized = await deps.workspace.resetToAccepted(handle);
+    if (!normalized.ok) {
+      infrastructureError = `workspace.resetToAccepted(final): ${normalized.error.message}`;
+    } else {
+      const checked = await deps.runner.run({
+        ...deps.config.command,
+        cwd: handle.worktreeRoot,
+      });
+      if (!checked.ok) {
+        infrastructureError = `final check: ${checked.error.message}`;
+      } else {
+        const diagnostics = parseIntakeOutput(
+          `${checked.value.stdout}${checked.value.stderr}`,
+          handle.worktreeRoot,
+        );
+        finalCheck = {
+          ran: true,
+          ok: diagnostics.length === 0,
+          errorCount: diagnostics.length,
+        };
+      }
+    }
+  }
+
   const produced = await deps.workspace.produce(handle);
   const artifact: ArtifactRef | null = produced.ok ? produced.value : null;
   await deps.workspace.close(handle);
@@ -429,7 +455,7 @@ export async function runSupervisor(
   let status: RunStatus;
   if (infrastructureError !== null || counts.needsHuman > 0) {
     status = "needs_human";
-  } else if (counts.failed > 0) {
+  } else if (counts.failed > 0 || !finalCheck.ok) {
     status = "failed";
   } else {
     status = "succeeded";
@@ -453,7 +479,7 @@ export async function runSupervisor(
     stopReason,
     counts,
     totalAttempts: state.totalAttempts,
-    finalCheck: { ran: false, ok: true, errorCount: 0 },
+    finalCheck,
     acceptedPatchIds,
     artifact,
   };
