@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -115,8 +115,7 @@ async function readEvents(root: string): Promise<Array<Record<string, unknown>>>
     .map((line) => JSON.parse(line) as Record<string, unknown>);
 }
 
-describe("cli run: 端到端单任务闭环", () => {
-  it(
+describe("cli run: 端到端单任务闭环", () => {  it(
     "修复成功：退出码 0、产物分支可检出、主仓库干净、事件含五类且 seq 单调",
     async () => {
       const root = await createRepo();
@@ -189,6 +188,202 @@ describe("cli run: 端到端单任务闭环", () => {
       }
       const finished = events.find((event) => event.kind === "task.finished");
       expect(finished).toMatchObject({ status: "failed", taskStopReason: "same_error_twice" });
+    },
+    120_000,
+  );
+});
+
+function tscOutput(cwd: string): string {
+  const result = spawnSync(process.execPath, [tscBin, "--noEmit"], {
+    cwd,
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  return `${result.stdout ?? ""}${result.stderr ?? ""}`;
+}
+
+async function createMultiRepo(): Promise<string> {
+  const root = await tempDir("supervisor-e2e-multi-");
+  git(root, ["init", "-q"]);
+  git(root, ["config", "user.name", "Supervisor E2E"]);
+  git(root, ["config", "user.email", "supervisor-e2e@example.com"]);
+  git(root, ["config", "core.autocrlf", "false"]);
+  git(root, ["config", "commit.gpgsign", "false"]);
+  await writeFile(
+    join(root, "tsconfig.json"),
+    JSON.stringify(
+      {
+        compilerOptions: {
+          target: "ES2022",
+          module: "ESNext",
+          moduleResolution: "Bundler",
+          strict: true,
+          noEmit: true,
+          skipLibCheck: true,
+        },
+        include: ["*.ts"],
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+  await writeFile(join(root, "broken-a.ts"), 'export const a: number = "not a number";\n', "utf8");
+  await writeFile(join(root, "broken-b.ts"), 'export const b: number = "also not a number";\n', "utf8");
+  await writeFile(join(root, ".gitignore"), ".supervisor/\n", "utf8");
+  git(root, ["add", "-A"]);
+  git(root, ["commit", "-qm", "initial"]);
+  return root;
+}
+
+const FIX_A = [
+  "diff --git a/broken-a.ts b/broken-a.ts",
+  "--- a/broken-a.ts",
+  "+++ b/broken-a.ts",
+  "@@ -1 +1 @@",
+  '-export const a: number = "not a number";',
+  "+export const a: number = 42;",
+  "",
+].join("\n");
+
+const FIX_B = [
+  "diff --git a/broken-b.ts b/broken-b.ts",
+  "--- a/broken-b.ts",
+  "+++ b/broken-b.ts",
+  "@@ -1 +1 @@",
+  '-export const b: number = "also not a number";',
+  "+export const b: number = 7;",
+  "",
+].join("\n");
+
+const COMMENT_A = [
+  "diff --git a/broken-a.ts b/broken-a.ts",
+  "--- a/broken-a.ts",
+  "+++ b/broken-a.ts",
+  "@@ -1 +1,2 @@",
+  "+// only a comment",
+  ' export const a: number = "not a number";',
+  "",
+].join("\n");
+
+function eventRunId(events: Array<Record<string, unknown>>): string {
+  const runId = events[0]?.runId;
+  if (typeof runId !== "string") {
+    throw new Error("事件缺少 runId");
+  }
+  return runId;
+}
+
+describe("cli run: 端到端多任务串行", () => {
+  it(
+    "全部修复成功：退出码 0、产物分支可检出且 tsc 无诊断、仅改目标文件、主仓库干净",
+    async () => {
+      const root = await createMultiRepo();
+      const baseCommit = git(root, ["rev-parse", "HEAD"]).trim();
+      const baselineOutput = tscOutput(root);
+      expect(baselineOutput).toContain("TS2322");
+      expect(baselineOutput).toContain("broken-a.ts");
+      expect(baselineOutput).toContain("broken-b.ts");
+
+      const planPath = await writePlan([
+        {
+          taskId: "broken-a.ts",
+          attemptNo: 1,
+          response: { kind: "patch", diff: FIX_A, changedFiles: ["broken-a.ts"] },
+        },
+        {
+          taskId: "broken-b.ts",
+          attemptNo: 1,
+          response: { kind: "patch", diff: FIX_B, changedFiles: ["broken-b.ts"] },
+        },
+      ]);
+
+      const code = await run(root, planPath);
+      expect(code).toBe(0);
+      expect(git(root, ["status", "--porcelain"]).trim()).toBe("");
+
+      const events = await readEvents(root);
+      const kinds = new Set(events.map((event) => event.kind));
+      for (const kind of [
+        "run.started",
+        "task.started",
+        "verdict.recorded",
+        "task.finished",
+        "run.stopped",
+      ]) {
+        expect(kinds.has(kind)).toBe(true);
+      }
+      expect(events[0]?.kind).toBe("run.started");
+      expect(events.at(-1)?.kind).toBe("run.stopped");
+      for (let index = 0; index < events.length; index += 1) {
+        expect(events[index]?.seq).toBe(index + 1);
+      }
+      expect(events.at(-1)).toMatchObject({
+        status: "succeeded",
+        stopReason: "queue_empty",
+        finalCheck: { ran: true, ok: true, errorCount: 0 },
+      });
+
+      const branch = `supervisor/${eventRunId(events)}`;
+      expect(git(root, ["rev-parse", "--verify", branch]).trim()).not.toBe("");
+
+      const changed = git(root, ["diff", "--name-only", baseCommit, branch])
+        .trim()
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .sort();
+      expect(changed).toEqual(["broken-a.ts", "broken-b.ts"]);
+
+      const checkoutParent = await tempDir("supervisor-artifact-");
+      const checkout = join(checkoutParent, "wt");
+      git(root, ["worktree", "add", "--detach", checkout, branch]);
+      expect(tscOutput(checkout).trim()).toBe("");
+    },
+    120_000,
+  );
+
+  it(
+    "一个任务失败另一个成功：退出码 1、失败补丁不进入已验收、成功补丁保留在产物分支",
+    async () => {
+      const root = await createMultiRepo();
+      const planPath = await writePlan([
+        {
+          taskId: "broken-a.ts",
+          attemptNo: 1,
+          response: { kind: "patch", diff: COMMENT_A, changedFiles: ["broken-a.ts"] },
+        },
+        {
+          taskId: "broken-a.ts",
+          attemptNo: 2,
+          response: { kind: "patch", diff: COMMENT_A, changedFiles: ["broken-a.ts"] },
+        },
+        {
+          taskId: "broken-b.ts",
+          attemptNo: 1,
+          response: { kind: "patch", diff: FIX_B, changedFiles: ["broken-b.ts"] },
+        },
+      ]);
+
+      const code = await run(root, planPath);
+      expect(code).toBe(1);
+      expect(git(root, ["status", "--porcelain"]).trim()).toBe("");
+
+      const events = await readEvents(root);
+      const stopped = events.at(-1);
+      expect(stopped).toMatchObject({ kind: "run.stopped", status: "failed" });
+      expect((stopped?.acceptedPatchIds as unknown[]).length).toBe(1);
+
+      const finished = events.filter((event) => event.kind === "task.finished");
+      expect(finished).toMatchObject([
+        { taskId: "broken-a.ts", status: "failed", taskStopReason: "same_error_twice" },
+        { taskId: "broken-b.ts", status: "succeeded" },
+      ]);
+
+      const branch = `supervisor/${eventRunId(events)}`;
+      expect(git(root, ["show", `${branch}:broken-b.ts`])).toContain(
+        "export const b: number = 7;",
+      );
+      expect(git(root, ["show", `${branch}:broken-a.ts`])).toContain('"not a number"');
     },
     120_000,
   );
