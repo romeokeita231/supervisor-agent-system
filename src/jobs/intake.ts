@@ -76,7 +76,18 @@ export async function runIntake(
 
   const raw = `${result.value.stdout}${result.value.stderr}`;
   const diagnostics = parseIntakeOutput(raw, req.cwd);
-  const evidenceRef = await writeEvidence(req.cwd, raw);
+  let evidenceRef: EvidenceRef;
+  try {
+    evidenceRef = await writeEvidence(req.cwd, raw);
+  } catch (error) {
+    return {
+      ok: false,
+      error: {
+        code: "command_unavailable",
+        message: `无法写入证据文件: ${error instanceof Error ? error.message : String(error)}`,
+      },
+    };
+  }
 
   if (diagnostics.length === 0 && SUSPICIOUS_DIAGNOSTIC_PATTERN.test(stripAnsi(raw))) {
     return {

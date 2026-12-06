@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Patch } from "../contracts/patch";
 import type { Policy } from "../contracts/policy";
 import type { TaskPlan } from "../contracts/task";
-import { createGuard } from "./guard";
+import { createGuard, parseChangedFilesFromDiff } from "./guard";
 
 const TS_IGNORE = "no-new-ts-ignore";
 const ANY = "no-new-any";
@@ -128,6 +128,31 @@ describe("guard: no-tsconfig-change", () => {
     expect(result.value.violations.map((hit) => hit.policyId)).toContain(TSCONFIG);
   });
 
+  it("修改任何以 tsconfig 开头的 basename 都命中（不要求 .json 结尾）", async () => {
+    const guard = createGuard(ALL);
+    for (const path of ["tsconfig.json", "tsconfig.base", "tsconfig.build.json", "config/tsconfig"]) {
+      const result = await guard.check({
+        ...REQ,
+        patch: patch(diffFor(path, ["  // changed"]), []),
+      });
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.value.violations.map((hit) => hit.policyId), path).toContain(TSCONFIG);
+    }
+  });
+
+  it("basename 不以 tsconfig 开头的文件不命中", async () => {
+    const guard = createGuard(ALL);
+    for (const path of ["src/a.ts", "src/not-tsconfig.json", "config/my-tsconfig.json"]) {
+      const result = await guard.check({ ...REQ, patch: patch(diffFor(path, ["const value = 1;"])) });
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.value.passed, path).toBe(true);
+    }
+  });
+
   it("修改普通源码文件不命中", async () => {
     const guard = createGuard(ALL);
     const result = await guard.check({
@@ -173,6 +198,34 @@ describe("guard: 策略筛选", () => {
       version: "1.2.3",
       evidenceRef: { kind: "diff", path: p.patchId },
     });
+  });
+});
+
+describe("parseChangedFilesFromDiff", () => {
+  it("返回 diff 中所有新增/修改文件的仓库相对路径", () => {
+    const diff = [
+      diffFor("src/a.ts", ["const a = 1;"]),
+      diffFor("src/b.ts", ["const b = 1;"]),
+    ].join("\n");
+
+    expect(parseChangedFilesFromDiff(diff)).toEqual(["src/a.ts", "src/b.ts"]);
+  });
+
+  it("删除文件时使用旧路径", () => {
+    const diff = [
+      "diff --git a/src/old.ts b/src/old.ts",
+      "deleted file mode 100644",
+      "--- a/src/old.ts",
+      "+++ /dev/null",
+      "@@ -1 +0,0 @@",
+      "-const a = 1;",
+    ].join("\n");
+
+    expect(parseChangedFilesFromDiff(diff)).toEqual(["src/old.ts"]);
+  });
+
+  it("无可识别文件头时返回 null", () => {
+    expect(parseChangedFilesFromDiff("not a diff")).toBeNull();
   });
 });
 

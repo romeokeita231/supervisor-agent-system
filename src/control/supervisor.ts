@@ -17,7 +17,7 @@ import type {
 import type { Verdict } from "../contracts/verdict";
 import { groupByFile } from "../jobs/grouper";
 import { parseIntakeOutput, runIntake } from "../jobs/intake";
-import type { Guard } from "./guard";
+import { parseChangedFilesFromDiff, type Guard } from "./guard";
 import type { Verifier } from "./verifier-mech";
 
 export interface SupervisorConfig {
@@ -258,12 +258,13 @@ export async function runSupervisor(
         break;
       }
 
+      const diffChangedFiles = parseChangedFilesFromDiff(proposed.value.diff);
       const patch: Patch = {
         patchId: hashDiff(proposed.value.diff),
         taskId: plan.taskId,
         attemptNo,
         diff: proposed.value.diff,
-        changedFiles: proposed.value.changedFiles,
+        changedFiles: diffChangedFiles ?? proposed.value.changedFiles,
       };
 
       const applied = await deps.workspace.applyPatch(handle, patch);
