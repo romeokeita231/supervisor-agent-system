@@ -302,7 +302,7 @@ export async function runSupervisor(
           break;
         }
         violations = [];
-        verdict = verified.value;
+        verdict = verified.value.verdict;
         passed = verdict.outcome === "pass";
         if (!passed) {
           failureMessages = verdictFeedback(verdict);

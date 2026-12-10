@@ -9,7 +9,7 @@ const ANY = "no-new-any";
 const TSCONFIG = "no-tsconfig-change";
 
 function policy(policyId: string, version = "v1"): Policy {
-  return { policyId, version, scope: "diff", description: policyId };
+  return { policyId, version, appliesTo: "diff", severity: "suspicious", description: policyId };
 }
 
 const ALL = [policy(TS_IGNORE), policy(ANY), policy(TSCONFIG)];

@@ -253,6 +253,7 @@ export function createGuard(policies: Policy[]): Guard {
         violations.push({
           policyId: policy.policyId,
           version: policy.version,
+          severity: policy.severity,
           message,
           evidenceRef: { kind: "diff", path: req.patch.patchId },
         });

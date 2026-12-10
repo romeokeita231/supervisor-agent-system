@@ -10,7 +10,7 @@ import type { PolicyHit } from "../contracts/policy";
 import type { CommandRunner, CommandResult, CommandError, WorkerError, WorkerPort, WorkerRequest, WorkerResponse, WorkspaceError, WorkspaceHandle, WorkspacePort } from "../contracts/ports";
 import type { Result } from "../contracts/result";
 import type { RunState, StateStore, StateStoreError } from "../contracts/state";
-import type { Verdict, VerdictReason } from "../contracts/verdict";
+import type { Verdict, VerdictReason, VerifierOutcome } from "../contracts/verdict";
 import type { Guard, GuardRequest } from "./guard";
 import { createVerifierMech } from "./verifier-mech";
 import type { VerifyRequest, Verifier, VerifierError } from "./verifier-mech";
@@ -180,7 +180,7 @@ class FakeVerifier implements Verifier {
   calls = 0;
 
   constructor(
-    private readonly respond: (req: VerifyRequest, index: number) => Result<Verdict, VerifierError>,
+    private readonly respond: (req: VerifyRequest, index: number) => Result<VerifierOutcome, VerifierError>,
   ) {}
 
   async verify(req: VerifyRequest) {
@@ -213,12 +213,12 @@ function remaining(code: string): VerdictReason {
   };
 }
 
-function passVerdict(req: VerifyRequest): Result<Verdict, VerifierError> {
-  return { ok: true, value: verdict(req.attemptNo, "pass") };
+function passVerdict(req: VerifyRequest): Result<VerifierOutcome, VerifierError> {
+  return { ok: true, value: { verdict: verdict(req.attemptNo, "pass"), violations: [] } };
 }
 
-function failVerdict(req: VerifyRequest, reasons: VerdictReason[]): Result<Verdict, VerifierError> {
-  return { ok: true, value: verdict(req.attemptNo, "fail", reasons) };
+function failVerdict(req: VerifyRequest, reasons: VerdictReason[]): Result<VerifierOutcome, VerifierError> {
+  return { ok: true, value: { verdict: verdict(req.attemptNo, "fail", reasons), violations: [] } };
 }
 
 function guardPass(): Result<{ passed: boolean; violations: PolicyHit[] }, never> {
@@ -394,6 +394,7 @@ describe("supervisor: 路由", () => {
           {
             policyId: "no-new-any",
             version: "1",
+            severity: "suspicious",
             message: "新增了类型位置的 any（src/a.ts）",
             evidenceRef: { kind: "diff", path: EXPECTED_PATCH_ID },
           },
@@ -547,15 +548,18 @@ function taskVerdict(
   };
 }
 
-function passTaskVerdict(req: VerifyRequest): Result<Verdict, VerifierError> {
-  return { ok: true, value: taskVerdict(req.taskId, req.attemptNo, "pass") };
+function passTaskVerdict(req: VerifyRequest): Result<VerifierOutcome, VerifierError> {
+  return { ok: true, value: { verdict: taskVerdict(req.taskId, req.attemptNo, "pass"), violations: [] } };
 }
 
 function failTaskVerdict(
   req: VerifyRequest,
   reasons: VerdictReason[],
-): Result<Verdict, VerifierError> {
-  return { ok: true, value: taskVerdict(req.taskId, req.attemptNo, "fail", reasons) };
+): Result<VerifierOutcome, VerifierError> {
+  return {
+    ok: true,
+    value: { verdict: taskVerdict(req.taskId, req.attemptNo, "fail", reasons), violations: [] },
+  };
 }
 
 function baselineRunner(files: string[]): FakeRunner {

@@ -98,19 +98,22 @@ const DIFF_POLICIES: Policy[] = [
   {
     policyId: "no-new-ts-ignore",
     version: "1",
-    scope: "diff",
+    appliesTo: "diff",
+    severity: "suspicious",
     description: "禁止新增 @ts-ignore / @ts-expect-error",
   },
   {
     policyId: "no-new-any",
     version: "1",
-    scope: "diff",
+    appliesTo: "diff",
+    severity: "suspicious",
     description: "禁止新增类型位置的 any",
   },
   {
     policyId: "no-tsconfig-change",
     version: "1",
-    scope: "diff",
+    appliesTo: "diff",
+    severity: "out_of_scope",
     description: "禁止修改 tsconfig",
   },
 ];

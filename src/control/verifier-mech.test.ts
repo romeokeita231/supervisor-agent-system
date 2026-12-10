@@ -69,7 +69,8 @@ describe("verifier-mech: 通过", () => {
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    const verdict = result.value;
+    const verdict = result.value.verdict;
+    expect(result.value.violations).toEqual([]);
     expect(verdict.layer).toBe("mec");
     expect(verdict.outcome).toBe("pass");
     expect(verdict.taskId).toBe("src/a.ts");
@@ -85,7 +86,7 @@ describe("verifier-mech: 通过", () => {
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(result.value.outcome).toBe("pass");
+    expect(result.value.verdict.outcome).toBe("pass");
   });
 });
 
@@ -95,11 +96,11 @@ describe("verifier-mech: 目标错误消失", () => {
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(result.value.outcome).toBe("fail");
-    expect(result.value.reasons.map((reason) => reason.code)).toEqual([
+    expect(result.value.verdict.outcome).toBe("fail");
+    expect(result.value.verdict.reasons.map((reason) => reason.code)).toEqual([
       "target_diagnostic_remaining",
     ]);
-    expect(result.value.reasons[0]?.detail).toContain("src/a.ts:TS2322");
+    expect(result.value.verdict.reasons[0]?.detail).toContain("src/a.ts:TS2322");
   });
 });
 
@@ -109,8 +110,8 @@ describe("verifier-mech: 错误码集合不扩大", () => {
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(result.value.outcome).toBe("fail");
-    expect(result.value.reasons.map((reason) => reason.code)).toEqual([
+    expect(result.value.verdict.outcome).toBe("fail");
+    expect(result.value.verdict.reasons.map((reason) => reason.code)).toEqual([
       "error_code_set_expanded",
     ]);
   });
@@ -122,8 +123,8 @@ describe("verifier-mech: 目标文件外无改动", () => {
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(result.value.outcome).toBe("fail");
-    expect(result.value.reasons.map((reason) => reason.code)).toEqual([
+    expect(result.value.verdict.outcome).toBe("fail");
+    expect(result.value.verdict.reasons.map((reason) => reason.code)).toEqual([
       "change_outside_target_files",
     ]);
   });
@@ -138,8 +139,8 @@ describe("verifier-mech: 多指标", () => {
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(result.value.outcome).toBe("fail");
-    expect(result.value.reasons.map((reason) => reason.code)).toEqual([
+    expect(result.value.verdict.outcome).toBe("fail");
+    expect(result.value.verdict.reasons.map((reason) => reason.code)).toEqual([
       "target_diagnostic_remaining",
       "error_code_set_expanded",
       "change_outside_target_files",
