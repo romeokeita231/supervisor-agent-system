@@ -2,22 +2,10 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { WorkerError, WorkerPort, WorkerRequest } from "../contracts/ports";
 import type { Result } from "../contracts/result";
+import { createModelClient } from "./model-client";
+import type { ModelHttpClient } from "./model-client";
 
-export interface ModelHttpRequest {
-  url: string;
-  headers: Record<string, string>;
-  body: string;
-  signal: AbortSignal;
-}
-
-export interface ModelHttpResponse {
-  status: number;
-  body: string;
-}
-
-export interface ModelHttpClient {
-  post(request: ModelHttpRequest): Promise<ModelHttpResponse>;
-}
+export type { ModelHttpClient, ModelHttpRequest, ModelHttpResponse } from "./model-client";
 
 export const MODEL_ENV = {
   baseUrl: "SUPERVISOR_MODEL_BASE_URL",
@@ -26,8 +14,6 @@ export const MODEL_ENV = {
 } as const;
 
 type ModelEnv = Record<string, string | undefined>;
-
-const REQUEST_TIMEOUT_MS = 120_000;
 
 const SYSTEM_PROMPT = [
   "你是修复 TypeScript 类型错误的执行方。",
@@ -41,26 +27,8 @@ function fail(code: WorkerError["code"], message: string): Result<never, WorkerE
   return { ok: false, error: { code, message } };
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
 export function missingModelEnvKeys(env: ModelEnv): string[] {
   return Object.values(MODEL_ENV).filter((key) => (env[key] ?? "").trim() === "");
-}
-
-function createFetchClient(): ModelHttpClient {
-  return {
-    async post(request) {
-      const response = await fetch(request.url, {
-        method: "POST",
-        headers: request.headers,
-        body: request.body,
-        signal: request.signal,
-      });
-      return { status: response.status, body: await response.text() };
-    },
-  };
 }
 
 function formatDiagnostics(req: WorkerRequest): string {
@@ -98,19 +66,6 @@ function buildUserPrompt(req: WorkerRequest, fileContents: string): string {
     `目标文件内容:\n${fileContents}`,
     `上一轮失败提示:\n${feedback}`,
   ].join("\n\n");
-}
-
-function extractContent(body: string): string | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(body);
-  } catch {
-    return null;
-  }
-  if (!isRecord(parsed) || !Array.isArray(parsed.choices)) return null;
-  const first: unknown = parsed.choices[0];
-  if (!isRecord(first) || !isRecord(first.message)) return null;
-  return typeof first.message.content === "string" ? first.message.content : null;
 }
 
 const FENCED_BLOCK = /```(?:diff|patch)?[^\S\n]*\r?\n([\s\S]*?)```/i;
@@ -151,7 +106,7 @@ function parseChangedFiles(diff: string): string[] {
 
 export function createModelWorkerFromEnv(
   env: ModelEnv,
-  client: ModelHttpClient = createFetchClient(),
+  http?: ModelHttpClient,
 ): WorkerPort {
   return {
     async propose(req) {
@@ -160,53 +115,28 @@ export function createModelWorkerFromEnv(
         return fail("unavailable", `缺少模型配置环境变量: ${missing.join(", ")}`);
       }
 
-      const baseUrl = env[MODEL_ENV.baseUrl]!.trim().replace(/\/+$/, "");
-      const apiKey = env[MODEL_ENV.apiKey]!.trim();
-      const model = env[MODEL_ENV.model]!.trim();
+      const modelClient = createModelClient(
+        {
+          baseUrl: env[MODEL_ENV.baseUrl]!,
+          apiKey: env[MODEL_ENV.apiKey]!,
+          model: env[MODEL_ENV.model]!,
+        },
+        http,
+      );
 
       const userPrompt = buildUserPrompt(req, await readTargetFiles(req));
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-
-      let response: ModelHttpResponse;
-      try {
-        response = await client.post({
-          url: `${baseUrl}/chat/completions`,
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${apiKey}`,
-          },
-          body: JSON.stringify({
-            model,
-            temperature: 0,
-            messages: [
-              { role: "system", content: SYSTEM_PROMPT },
-              { role: "user", content: userPrompt },
-            ],
-          }),
-          signal: controller.signal,
-        });
-      } catch (error) {
-        const message = controller.signal.aborted
-          ? "模型请求超时"
-          : error instanceof Error
-            ? error.message
-            : String(error);
-        return fail("unavailable", `模型请求失败: ${message}`);
-      } finally {
-        clearTimeout(timer);
+      const result = await modelClient.postChat(
+        [
+          { role: "system", content: SYSTEM_PROMPT },
+          { role: "user", content: userPrompt },
+        ],
+        { temperature: 0 },
+      );
+      if (!result.ok) {
+        return fail(result.error.code, result.error.message);
       }
 
-      if (response.status < 200 || response.status >= 300) {
-        return fail("unavailable", `模型服务返回 HTTP ${response.status}`);
-      }
-
-      const content = extractContent(response.body);
-      if (content === null) {
-        return fail("invalid_output", "模型响应缺少 choices[0].message.content");
-      }
-
-      const text = content.trim();
+      const text = result.value.content.trim();
       const blocked = /^BLOCKED\s*:\s*([\s\S]*)$/i.exec(text);
       if (blocked !== null) {
         return {
