@@ -1,7 +1,9 @@
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { main } from "./cli";
+import type { VerdictLayer } from "./contracts/verdict";
+import type { Verifier } from "./control/verifier-mech";
+import { main, runCommand } from "./cli";
 
 const require = createRequire(import.meta.url);
 const tscBin = require.resolve("typescript/bin/tsc");
@@ -89,5 +91,60 @@ describe("cli run: 模型执行方装配", () => {
     expect(stderr).toContain("SUPERVISOR_MODEL_BASE_URL");
     expect(stderr).toContain("SUPERVISOR_MODEL_API_KEY");
     expect(stderr).toContain("SUPERVISOR_MODEL");
+  });
+});
+
+function fakeVerifier(layer: VerdictLayer): Verifier {
+  return {
+    layer,
+    verify: async () => {
+      throw new Error("判定链不合法时不应调用判定器");
+    },
+  };
+}
+
+describe("cli run: 开跑前校验", () => {
+  it("缺少任一意图配置键时退出码 2 并提示缺失键名", async () => {
+    vi.stubEnv("SUPERVISOR_INTENT_BASE_URL", "https://intent.example.com/v1");
+    vi.stubEnv("SUPERVISOR_INTENT_API_KEY", "intent-key");
+    vi.stubEnv("SUPERVISOR_INTENT_MODEL", "");
+
+    const code = await main(["run", "--worker", "scripted"]);
+
+    expect(code).toBe(2);
+    expect(stderr).toContain("SUPERVISOR_INTENT_MODEL");
+  });
+
+  it("--worker model 下意图模型名与执行方模型名相同则退出码 2", async () => {
+    vi.stubEnv("SUPERVISOR_MODEL_BASE_URL", "https://model.example.com/v1");
+    vi.stubEnv("SUPERVISOR_MODEL_API_KEY", "model-key");
+    vi.stubEnv("SUPERVISOR_MODEL", "shared-model");
+    vi.stubEnv("SUPERVISOR_INTENT_BASE_URL", "https://intent.example.com/v1");
+    vi.stubEnv("SUPERVISOR_INTENT_API_KEY", "intent-key");
+    vi.stubEnv("SUPERVISOR_INTENT_MODEL", "shared-model");
+
+    const code = await main(["run", "--worker", "model"]);
+
+    expect(code).toBe(2);
+    expect(stderr).toContain("SUPERVISOR_INTENT_MODEL");
+    expect(stderr).toContain("SUPERVISOR_MODEL");
+  });
+
+  it("判定链缺少层时退出码 2", async () => {
+    const code = await runCommand(["--worker", "scripted"], {
+      verifiers: [fakeVerifier("mec"), fakeVerifier("scope")],
+    });
+
+    expect(code).toBe(2);
+    expect(stderr).toContain("intent");
+  });
+
+  it("判定链层序不合法时退出码 2", async () => {
+    const code = await runCommand(["--worker", "scripted"], {
+      verifiers: [fakeVerifier("scope"), fakeVerifier("mec"), fakeVerifier("intent")],
+    });
+
+    expect(code).toBe(2);
+    expect(stderr).toContain("顺序");
   });
 });

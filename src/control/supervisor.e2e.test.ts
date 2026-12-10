@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { main } from "../cli";
 
 const require = createRequire(import.meta.url);
@@ -27,7 +27,19 @@ async function tempDir(prefix: string): Promise<string> {
   return dir;
 }
 
+beforeEach(() => {
+  vi.stubEnv("SUPERVISOR_INTENT_BASE_URL", "https://intent.example.com/v1");
+  vi.stubEnv("SUPERVISOR_INTENT_API_KEY", "intent-key");
+  vi.stubEnv("SUPERVISOR_INTENT_MODEL", "intent-model");
+  vi.stubGlobal("fetch", async () => ({
+    status: 200,
+    text: async () => JSON.stringify({ choices: [{ message: { content: "通过" } }] }),
+  }));
+});
+
 afterEach(async () => {
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
   await Promise.all(created.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 

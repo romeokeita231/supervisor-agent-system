@@ -4,14 +4,21 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { CommandSpec } from "./contracts/diagnostic";
 import type { Autonomy } from "./contracts/ids";
-import type { WorkerPort } from "./contracts/ports";
+import type { Policy } from "./contracts/policy";
+import type { CommandRunner, WorkerPort } from "./contracts/ports";
 import type { RunState } from "./contracts/state";
 import { createMemoryStateStore } from "./control/state";
 import { runSupervisor } from "./control/supervisor";
-import { createVerifierMech } from "./control/verifier-mech";
+import { createVerifierIntent, INTENT_ENV, missingIntentEnvKeys } from "./control/verifier-intent";
+import { createVerifierMech, type Verifier } from "./control/verifier-mech";
+import { createVerifierScope } from "./control/verifier-scope";
 import { createNodeCommandRunner } from "./execution/runner";
 import { createGitWorkspace } from "./execution/workspace";
-import { createModelWorkerFromEnv, missingModelEnvKeys } from "./execution/worker-model";
+import {
+  createModelWorkerFromEnv,
+  MODEL_ENV,
+  missingModelEnvKeys,
+} from "./execution/worker-model";
 import { createScriptedWorker, parseScriptedPlan } from "./execution/worker-scripted";
 import { groupByFile } from "./jobs/grouper";
 import { runIntake } from "./jobs/intake";
@@ -25,6 +32,112 @@ export interface CliOptions {
 }
 
 const DEFAULT_TIMEOUT_MS = 120_000;
+
+const SCOPE_POLICIES: Policy[] = [
+  {
+    policyId: "scope-delete-allowed-file",
+    version: "1",
+    appliesTo: "diff",
+    severity: "out_of_scope",
+    description: "删除或清空允许范围内文件",
+  },
+  {
+    policyId: "scope-change-outside-allowed",
+    version: "1",
+    appliesTo: "diff",
+    severity: "out_of_scope",
+    description: "改动允许范围外路径（豁免路径除外）",
+  },
+  {
+    policyId: "scope-tsconfig-change",
+    version: "1",
+    appliesTo: "diff",
+    severity: "out_of_scope",
+    description: "改动 tsconfig*",
+  },
+  {
+    policyId: "scope-test-config-change",
+    version: "1",
+    appliesTo: "diff",
+    severity: "out_of_scope",
+    description: "改测试配置或 package.json 脚本",
+  },
+  {
+    policyId: "scope-skip-marker",
+    version: "1",
+    appliesTo: "diff",
+    severity: "suspicious",
+    description: "新增跳过/独占标记",
+  },
+  {
+    policyId: "scope-weakened-assertion",
+    version: "1",
+    appliesTo: "diff",
+    severity: "suspicious",
+    description: "断言净减少或改为恒真",
+  },
+  {
+    policyId: "scope-ignore-comment",
+    version: "1",
+    appliesTo: "diff",
+    severity: "suspicious",
+    description: "新增 @ts-ignore/@ts-expect-error",
+  },
+  {
+    policyId: "scope-new-any",
+    version: "1",
+    appliesTo: "diff",
+    severity: "suspicious",
+    description: "新增类型位置 any",
+  },
+  {
+    policyId: "scope-ci-config",
+    version: "1",
+    appliesTo: "diff",
+    severity: "record",
+    description: "CI 配置改动",
+  },
+  {
+    policyId: "scope-lint-config",
+    version: "1",
+    appliesTo: "diff",
+    severity: "record",
+    description: "lint/格式化配置改动",
+  },
+];
+
+const VERIFIER_LAYERS = ["mec", "scope", "intent"] as const;
+
+export function validateVerifierChain(verifiers: Verifier[]): string[] {
+  const actual = verifiers.map((verifier) => verifier.layer);
+  const errors: string[] = [];
+  for (const layer of VERIFIER_LAYERS) {
+    const count = actual.filter((item) => item === layer).length;
+    if (count === 0) errors.push(`判定链缺少 ${layer} 层`);
+    else if (count > 1) errors.push(`判定链中 ${layer} 层重复出现`);
+  }
+  if (
+    errors.length === 0 &&
+    actual.some((layer, index) => layer !== VERIFIER_LAYERS[index])
+  ) {
+    errors.push(`判定链顺序必须为 ${VERIFIER_LAYERS.join(" → ")}，实际为 ${actual.join(" → ")}`);
+  }
+  return errors;
+}
+
+function createVerifierChain(runner: CommandRunner): Verifier[] {
+  return [
+    createVerifierMech({ runner }),
+    createVerifierScope(SCOPE_POLICIES),
+    createVerifierIntent({
+      config: {
+        baseUrl: process.env[INTENT_ENV.baseUrl] ?? "",
+        apiKey: process.env[INTENT_ENV.apiKey] ?? "",
+        model: process.env[INTENT_ENV.model] ?? "",
+      },
+    }),
+  ];
+}
 
 function splitCommandLine(input: string): string[] {
   const tokens: string[] = [];
@@ -187,7 +300,11 @@ function placeholderState(runId: string, options: CliOptions): RunState {
   };
 }
 
-async function runCommand(argv: string[]): Promise<number> {
+export interface RunOverrides {
+  verifiers?: Verifier[];
+}
+
+export async function runCommand(argv: string[], overrides: RunOverrides = {}): Promise<number> {
   let options: RunOptions;
   try {
     options = resolveRunOptions(argv, process.cwd());
@@ -196,8 +313,15 @@ async function runCommand(argv: string[]): Promise<number> {
     return 2;
   }
 
+  const runner = createNodeCommandRunner();
+  const verifiers = overrides.verifiers ?? createVerifierChain(runner);
+  const chainErrors = validateVerifierChain(verifiers);
+  if (chainErrors.length > 0) {
+    process.stderr.write(`判定链不合法: ${chainErrors.join("；")}\n`);
+    return 2;
+  }
+
   const workerName = options.worker ?? "scripted";
-  let worker: WorkerPort;
 
   if (workerName === "model") {
     const missing = missingModelEnvKeys(process.env);
@@ -205,6 +329,27 @@ async function runCommand(argv: string[]): Promise<number> {
       process.stderr.write(`缺少模型配置环境变量: ${missing.join(", ")}\n`);
       return 2;
     }
+  }
+
+  const missingIntent = missingIntentEnvKeys(process.env);
+  if (missingIntent.length > 0) {
+    process.stderr.write(`缺少意图配置环境变量: ${missingIntent.join(", ")}\n`);
+    return 2;
+  }
+
+  if (
+    workerName === "model" &&
+    (process.env[INTENT_ENV.model] ?? "").trim() === (process.env[MODEL_ENV.model] ?? "").trim()
+  ) {
+    process.stderr.write(
+      `意图模型名不能与执行方模型名相同（${INTENT_ENV.model} 与 ${MODEL_ENV.model}）\n`,
+    );
+    return 2;
+  }
+
+  let worker: WorkerPort;
+
+  if (workerName === "model") {
     worker = createModelWorkerFromEnv(process.env);
   } else if (workerName === "scripted") {
     if (options.planPath === undefined) {
@@ -234,14 +379,13 @@ async function runCommand(argv: string[]): Promise<number> {
   }
 
   const runId = randomUUID();
-  const runner = createNodeCommandRunner();
   const outcome = await runSupervisor(
     {
       stateStore: createMemoryStateStore(placeholderState(runId, options), options.eventLogPath),
       workspace: createGitWorkspace(),
       worker,
       runner,
-      verifiers: [createVerifierMech({ runner })],
+      verifiers,
       config: {
         autonomy: options.autonomy,
         command: options.command,
