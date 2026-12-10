@@ -4,10 +4,8 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { CommandSpec } from "./contracts/diagnostic";
 import type { Autonomy } from "./contracts/ids";
-import type { Policy } from "./contracts/policy";
 import type { WorkerPort } from "./contracts/ports";
 import type { RunState } from "./contracts/state";
-import { createGuard } from "./control/guard";
 import { createMemoryStateStore } from "./control/state";
 import { runSupervisor } from "./control/supervisor";
 import { createVerifierMech } from "./control/verifier-mech";
@@ -93,30 +91,6 @@ export interface RunOptions extends CliOptions {
   worker: string | undefined;
   planPath: string | undefined;
 }
-
-const DIFF_POLICIES: Policy[] = [
-  {
-    policyId: "no-new-ts-ignore",
-    version: "1",
-    appliesTo: "diff",
-    severity: "suspicious",
-    description: "禁止新增 @ts-ignore / @ts-expect-error",
-  },
-  {
-    policyId: "no-new-any",
-    version: "1",
-    appliesTo: "diff",
-    severity: "suspicious",
-    description: "禁止新增类型位置的 any",
-  },
-  {
-    policyId: "no-tsconfig-change",
-    version: "1",
-    appliesTo: "diff",
-    severity: "out_of_scope",
-    description: "禁止修改 tsconfig",
-  },
-];
 
 function resolveRunOptions(argv: string[], processCwd: string): RunOptions {
   let repoRoot: string | undefined;
@@ -267,8 +241,7 @@ async function runCommand(argv: string[]): Promise<number> {
       workspace: createGitWorkspace(),
       worker,
       runner,
-      guard: createGuard(DIFF_POLICIES),
-      verifier: createVerifierMech({ runner }),
+      verifiers: [createVerifierMech({ runner })],
       config: {
         autonomy: options.autonomy,
         command: options.command,

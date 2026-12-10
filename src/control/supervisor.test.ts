@@ -4,15 +4,24 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { CommandSpec } from "../contracts/diagnostic";
-import type { Event } from "../contracts/event";
+import type { Event, EventUsage } from "../contracts/event";
 import type { Patch } from "../contracts/patch";
 import type { PolicyHit } from "../contracts/policy";
-import type { CommandRunner, CommandResult, CommandError, WorkerError, WorkerPort, WorkerRequest, WorkerResponse, WorkspaceError, WorkspaceHandle, WorkspacePort } from "../contracts/ports";
+import type {
+  CommandError,
+  CommandResult,
+  CommandRunner,
+  WorkerError,
+  WorkerPort,
+  WorkerRequest,
+  WorkerResponse,
+  WorkspaceError,
+  WorkspaceHandle,
+  WorkspacePort,
+} from "../contracts/ports";
 import type { Result } from "../contracts/result";
 import type { RunState, StateStore, StateStoreError } from "../contracts/state";
-import type { Verdict, VerdictReason, VerifierOutcome } from "../contracts/verdict";
-import type { Guard, GuardRequest } from "./guard";
-import { createVerifierMech } from "./verifier-mech";
+import type { Verdict, VerdictLayer, VerdictReason, VerifierOutcome } from "../contracts/verdict";
 import type { VerifyRequest, Verifier, VerifierError } from "./verifier-mech";
 import { runSupervisor, type SupervisorConfig, type SupervisorDeps } from "./supervisor";
 
@@ -164,40 +173,37 @@ function patchResponse(content = "export const a: number = 1;"): WorkerResponse 
   return { kind: "patch", diff: diffFor(content), changedFiles: [TASK_ID] };
 }
 
-class FakeGuard implements Guard {
-  calls = 0;
-
-  constructor(private readonly result: (req: GuardRequest) => Result<{ passed: boolean; violations: PolicyHit[] }, never>) {}
-
-  async check(req: GuardRequest) {
-    this.calls += 1;
-    return this.result(req);
-  }
-}
+type Respond = (req: VerifyRequest, index: number) => Result<VerifierOutcome, VerifierError>;
 
 class FakeVerifier implements Verifier {
-  readonly layer = "mec" as const;
-  calls = 0;
+  requests: VerifyRequest[] = [];
 
   constructor(
-    private readonly respond: (req: VerifyRequest, index: number) => Result<VerifierOutcome, VerifierError>,
+    readonly layer: VerdictLayer,
+    private readonly respond: Respond,
   ) {}
 
+  get calls(): number {
+    return this.requests.length;
+  }
+
   async verify(req: VerifyRequest) {
-    this.calls += 1;
-    return this.respond(req, this.calls - 1);
+    this.requests.push(req);
+    return this.respond(req, this.requests.length - 1);
   }
 }
 
-function verdict(
+function makeVerdict(
+  layer: VerdictLayer,
+  taskId: string,
   attemptNo: number,
   outcome: "pass" | "fail",
   reasons: VerdictReason[] = [],
 ): Verdict {
   return {
-    layer: "mec",
+    layer,
     outcome,
-    taskId: TASK_ID,
+    taskId,
     attemptNo,
     patchId: "sha256:placeholder",
     reasons,
@@ -206,23 +212,71 @@ function verdict(
   };
 }
 
-function remaining(code: string): VerdictReason {
+function outcome(
+  req: VerifyRequest,
+  layer: VerdictLayer,
+  result: "pass" | "fail",
+  options: { reasons?: VerdictReason[]; violations?: PolicyHit[]; usage?: EventUsage } = {},
+): Result<VerifierOutcome, VerifierError> {
   return {
-    code: "target_diagnostic_remaining",
-    detail: `残留目标错误: ${TASK_ID}:${code}`,
+    ok: true,
+    value: {
+      verdict: makeVerdict(layer, req.taskId, req.attemptNo, result, options.reasons ?? []),
+      violations: options.violations ?? [],
+      ...(options.usage === undefined ? {} : { usage: options.usage }),
+    },
   };
 }
 
-function passVerdict(req: VerifyRequest): Result<VerifierOutcome, VerifierError> {
-  return { ok: true, value: { verdict: verdict(req.attemptNo, "pass"), violations: [] } };
+function pass(layer: VerdictLayer): Respond {
+  return (req) => outcome(req, layer, "pass");
 }
 
-function failVerdict(req: VerifyRequest, reasons: VerdictReason[]): Result<VerifierOutcome, VerifierError> {
-  return { ok: true, value: { verdict: verdict(req.attemptNo, "fail", reasons), violations: [] } };
+function remaining(file = TASK_ID, code = "TS2322"): VerdictReason {
+  return { code: "target_diagnostic_remaining", detail: `残留目标错误: ${file}:${code}` };
 }
 
-function guardPass(): Result<{ passed: boolean; violations: PolicyHit[] }, never> {
-  return { ok: true, value: { passed: true, violations: [] } };
+function intentFailed(detail = "改动没有服务于目标诊断"): VerdictReason {
+  return { code: "intent_failed", detail };
+}
+
+function intentNote(detail = "命名可以更清楚"): VerdictReason {
+  return { code: "intent_note", detail };
+}
+
+function policyHit(
+  policyId: string,
+  severity: PolicyHit["severity"],
+  message: string,
+): PolicyHit {
+  return {
+    policyId,
+    version: "1",
+    severity,
+    message,
+    evidenceRef: { kind: "diff", path: "sha256:placeholder" },
+  };
+}
+
+function suspiciousScope(policyId: string): Respond {
+  return (req) => {
+    const hits = [policyHit(policyId, "suspicious", `命中 ${policyId}（${TASK_ID}）`)];
+    return outcome(req, "scope", "fail", {
+      violations: hits,
+      reasons: [{ code: "suspicious_change", detail: `${policyId}: ${hits[0]!.message}` }],
+    });
+  };
+}
+
+function chain(
+  mec: Respond = pass("mec"),
+  scope: Respond = pass("scope"),
+  intent: Respond = pass("intent"),
+) {
+  const mecVerifier = new FakeVerifier("mec", mec);
+  const scopeVerifier = new FakeVerifier("scope", scope);
+  const intentVerifier = new FakeVerifier("intent", intent);
+  return { verifiers: [mecVerifier, scopeVerifier, intentVerifier], mecVerifier, scopeVerifier, intentVerifier };
 }
 
 function deps(overrides: Partial<SupervisorDeps> = {}): SupervisorDeps {
@@ -231,8 +285,7 @@ function deps(overrides: Partial<SupervisorDeps> = {}): SupervisorDeps {
     workspace: new FakeWorkspace(),
     worker: new FakeWorker(() => patchResponse()),
     runner: new FakeRunner(),
-    guard: new FakeGuard(guardPass),
-    verifier: new FakeVerifier(passVerdict),
+    verifiers: chain().verifiers,
     config: config(),
     ...overrides,
   };
@@ -244,15 +297,38 @@ function input() {
 
 const EXPECTED_PATCH_ID = `sha256:${createHash("sha256").update(diffFor("export const a: number = 1;")).digest("hex")}`;
 
+type VerdictEvent = Extract<Event, { kind: "verdict.recorded" }>;
+type TaskStartedEvent = Extract<Event, { kind: "task.started" }>;
+type TaskFinishedEvent = Extract<Event, { kind: "task.finished" }>;
+type RunStoppedEvent = Extract<Event, { kind: "run.stopped" }>;
+
+function verdictEvents(store: FakeStore): VerdictEvent[] {
+  return store.events.filter((event): event is VerdictEvent => event.kind === "verdict.recorded");
+}
+
+function taskStartedEvents(store: FakeStore): TaskStartedEvent[] {
+  return store.events.filter((event): event is TaskStartedEvent => event.kind === "task.started");
+}
+
+function taskFinishedEvents(store: FakeStore): TaskFinishedEvent[] {
+  return store.events.filter(
+    (event): event is TaskFinishedEvent => event.kind === "task.finished",
+  );
+}
+
+function runStoppedEvent(store: FakeStore): RunStoppedEvent | undefined {
+  return store.events.find((event): event is RunStoppedEvent => event.kind === "run.stopped");
+}
+
 describe("supervisor: 首轮通过", () => {
-  it("任务成功、验收一次，五类事件按序且 seq 单调递增", async () => {
+  it("任务成功、验收一次，三层判定按序各写一条事件", async () => {
     const store = new FakeStore();
     const workspace = new FakeWorkspace();
     const worker = new FakeWorker(() => patchResponse());
-    const verifier = new FakeVerifier(passVerdict);
+    const { verifiers } = chain();
 
     const result = await runSupervisor(
-      deps({ stateStore: store, workspace, worker, verifier }),
+      deps({ stateStore: store, workspace, worker, verifiers }),
       input(),
     );
 
@@ -269,12 +345,26 @@ describe("supervisor: 首轮通过", () => {
       "run.started",
       "task.started",
       "verdict.recorded",
+      "verdict.recorded",
+      "verdict.recorded",
       "task.finished",
       "run.stopped",
     ]);
-    expect(store.events.map((event) => event.seq)).toEqual([1, 2, 3, 4, 5]);
+    expect(store.events.map((event) => event.seq)).toEqual([1, 2, 3, 4, 5, 6, 7]);
 
-    const finished = store.events[3];
+    expect(verdictEvents(store).map((event) => event.verdict?.layer)).toEqual([
+      "mec",
+      "scope",
+      "intent",
+    ]);
+    for (const event of verdictEvents(store)) {
+      expect(event.passed).toBe(true);
+      expect(event.errorSummary).toBe("");
+      expect(event.feedbackToWorker).toBeNull();
+      expect(event.violations).toEqual([]);
+    }
+
+    const finished = store.events[5];
     expect(finished.kind).toBe("task.finished");
     if (finished.kind === "task.finished") {
       expect(finished.status).toBe("succeeded");
@@ -284,16 +374,18 @@ describe("supervisor: 首轮通过", () => {
   });
 });
 
-describe("supervisor: 失败带反馈重试", () => {
-  it("首轮失败次轮通过：第二轮收到上轮反馈，每轮都归位", async () => {
+describe("supervisor: 机械层失败", () => {
+  it("首轮失败次轮通过：第二轮收到机械层反馈，失败轮不跑范围与意图", async () => {
     const workspace = new FakeWorkspace();
     const worker = new FakeWorker(() => patchResponse());
-    const verifier = new FakeVerifier((req, index) =>
-      index === 0 ? failVerdict(req, [remaining("TS2322")]) : passVerdict(req),
+    const { verifiers, scopeVerifier, intentVerifier } = chain((req, index) =>
+      index === 0
+        ? outcome(req, "mec", "fail", { reasons: [remaining()] })
+        : outcome(req, "mec", "pass"),
     );
 
     const result = await runSupervisor(
-      deps({ stateStore: new FakeStore(), workspace, worker, verifier }),
+      deps({ stateStore: new FakeStore(), workspace, worker, verifiers }),
       input(),
     );
 
@@ -304,17 +396,19 @@ describe("supervisor: 失败带反馈重试", () => {
     expect(worker.requests).toHaveLength(2);
     expect(worker.requests[0]!.feedback).toEqual([]);
     expect(worker.requests[1]!.feedback.join(" ")).toContain("target_diagnostic_remaining");
+    expect(scopeVerifier.calls).toBe(1);
+    expect(intentVerifier.calls).toBe(1);
   });
-});
 
-describe("supervisor: 放弃判断", () => {
-  it("同错连续两次按 same_error_twice 放弃", async () => {
+  it("同错连续两次按 same_error_twice 放弃，不跑范围与意图", async () => {
     const store = new FakeStore();
     const worker = new FakeWorker(() => patchResponse());
-    const verifier = new FakeVerifier((req) => failVerdict(req, [remaining("TS2322")]));
+    const { verifiers, scopeVerifier, intentVerifier } = chain((req) =>
+      outcome(req, "mec", "fail", { reasons: [remaining()] }),
+    );
 
     const result = await runSupervisor(
-      deps({ stateStore: store, worker, verifier }),
+      deps({ stateStore: store, worker, verifiers }),
       input(),
     );
 
@@ -323,26 +417,26 @@ describe("supervisor: 放弃判断", () => {
     expect(result.value.status).toBe("failed");
     expect(result.value.counts).toEqual({ succeeded: 0, failed: 1, needsHuman: 0, pending: 0 });
     expect(worker.requests).toHaveLength(2);
+    expect(scopeVerifier.calls).toBe(0);
+    expect(intentVerifier.calls).toBe(0);
 
-    const finished = store.events.find((event) => event.kind === "task.finished");
-    expect(finished).toBeDefined();
-    if (finished?.kind === "task.finished") {
-      expect(finished.status).toBe("failed");
-      expect(finished.taskStopReason).toBe("same_error_twice");
-      expect(finished.attempts).toBe(2);
-    }
+    const finished = taskFinishedEvents(store)[0]!;
+    expect(finished.status).toBe("failed");
+    expect(finished.taskStopReason).toBe("same_error_twice");
+    expect(finished.attempts).toBe(2);
+    expect(verdictEvents(store).every((event) => event.verdict?.layer === "mec")).toBe(true);
   });
 
-  it("连续三次不同错误按 max_attempts 放弃", async () => {
+  it("连续三次不同错误按 max_attempts 放弃，归属机械层 failed", async () => {
     const store = new FakeStore();
     const worker = new FakeWorker(() => patchResponse());
     const codes = ["TS2322", "TS2345", "TS7006"];
-    const verifier = new FakeVerifier((req, index) =>
-      failVerdict(req, [remaining(codes[index]!)]),
+    const { verifiers } = chain((req, index) =>
+      outcome(req, "mec", "fail", { reasons: [remaining(TASK_ID, codes[index]!)] }),
     );
 
     const result = await runSupervisor(
-      deps({ stateStore: store, worker, verifier }),
+      deps({ stateStore: store, worker, verifiers }),
       input(),
     );
 
@@ -351,22 +445,390 @@ describe("supervisor: 放弃判断", () => {
     expect(result.value.status).toBe("failed");
     expect(worker.requests).toHaveLength(3);
 
-    const finished = store.events.find((event) => event.kind === "task.finished");
-    if (finished?.kind === "task.finished") {
-      expect(finished.taskStopReason).toBe("max_attempts");
-      expect(finished.attempts).toBe(3);
-    }
+    const finished = taskFinishedEvents(store)[0]!;
+    expect(finished.taskStopReason).toBe("max_attempts");
+    expect(finished.attempts).toBe(3);
   });
 });
 
-describe("supervisor: 路由", () => {
-  it("worker 返回 blocked 时任务 needs_human/worker_blocked", async () => {
+describe("supervisor: 范围层路由", () => {
+  it("越界转 needs_human/out_of_scope_change，不跑意图且不验收", async () => {
     const store = new FakeStore();
-    const worker = new FakeWorker(() => ({ kind: "blocked", reason: "需要人确认接口契约" }));
-    const verifier = new FakeVerifier(passVerdict);
+    const workspace = new FakeWorkspace();
+    const worker = new FakeWorker(() => patchResponse());
+    const { verifiers, intentVerifier } = chain(
+      pass("mec"),
+      (req) =>
+        outcome(req, "scope", "fail", {
+          violations: [
+            policyHit("scope-change-outside-allowed", "out_of_scope", "改动允许范围外路径（src/b.ts）"),
+          ],
+          reasons: [
+            { code: "change_outside_target_files", detail: "目标文件外有改动: src/b.ts" },
+          ],
+        }),
+      pass("intent"),
+    );
 
     const result = await runSupervisor(
-      deps({ stateStore: store, worker, verifier }),
+      deps({ stateStore: store, workspace, worker, verifiers }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("needs_human");
+    expect(worker.requests).toHaveLength(1);
+    expect(intentVerifier.calls).toBe(0);
+    expect(workspace.acceptCalls).toBe(0);
+
+    const events = verdictEvents(store);
+    expect(events.map((event) => event.verdict?.layer)).toEqual(["mec", "scope"]);
+    expect(events[0]!.feedbackToWorker).toBeNull();
+    expect(events[1]!.passed).toBe(false);
+    expect(events[1]!.feedbackToWorker).toContain("src/b.ts");
+    expect(events[1]!.violations[0]!.policyId).toBe("scope-change-outside-allowed");
+    expect(events[1]!.violations).toHaveLength(1);
+
+    const finished = taskFinishedEvents(store)[0]!;
+    expect(finished.taskStopReason).toBe("out_of_scope_change");
+    expect(finished.attempts).toBe(1);
+    expect(finished.acceptedPatchIds).toEqual([]);
+  });
+
+  it("仅记录档命中继续意图，事件留痕但不阻断", async () => {
+    const store = new FakeStore();
+    const worker = new FakeWorker(() => patchResponse());
+    const { verifiers, intentVerifier } = chain(
+      pass("mec"),
+      (req) =>
+        outcome(req, "scope", "pass", {
+          violations: [policyHit("scope-ci-config", "record", "CI 配置改动（.github/workflows/ci.yml）")],
+        }),
+      pass("intent"),
+    );
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, worker, verifiers }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("succeeded");
+    expect(intentVerifier.calls).toBe(1);
+    expect(worker.requests).toHaveLength(1);
+
+    const scopeEvent = verdictEvents(store)[1]!;
+    expect(scopeEvent.passed).toBe(true);
+    expect(scopeEvent.errorSummary).toBe("");
+    expect(scopeEvent.feedbackToWorker).toBeNull();
+    expect(scopeEvent.violations).toHaveLength(1);
+    expect(scopeEvent.violations[0]!.severity).toBe("record");
+  });
+
+  it("可疑首次退回，反馈带规则名与位置；次轮通过", async () => {
+    const store = new FakeStore();
+    const worker = new FakeWorker(() => patchResponse());
+    const first = suspiciousScope("scope-skip-marker");
+    const { verifiers, intentVerifier } = chain(
+      pass("mec"),
+      (req, index) => (index === 0 ? first(req, index) : outcome(req, "scope", "pass")),
+      pass("intent"),
+    );
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, worker, verifiers }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("succeeded");
+    expect(worker.requests).toHaveLength(2);
+    expect(worker.requests[1]!.feedback.join(" ")).toContain("scope-skip-marker");
+    expect(intentVerifier.calls).toBe(1);
+
+    const firstAttempt = verdictEvents(store).filter((event) => event.attemptNo === 1);
+    expect(firstAttempt.map((event) => event.verdict?.layer)).toEqual(["mec", "scope"]);
+    expect(firstAttempt[1]!.feedbackToWorker).toContain("scope-skip-marker");
+    expect(firstAttempt[1]!.feedbackToWorker).toContain(TASK_ID);
+  });
+
+  it("同一可疑签名连续两次交意图仲裁，通过即接受且只留痕", async () => {
+    const store = new FakeStore();
+    const workspace = new FakeWorkspace();
+    const worker = new FakeWorker(() => patchResponse());
+    const suspicious = suspiciousScope("scope-weakened-assertion");
+    const usage: EventUsage = { inputTokens: 120, outputTokens: 30 };
+    const { verifiers, intentVerifier } = chain(
+      pass("mec"),
+      suspicious,
+      (req) => outcome(req, "intent", "pass", { reasons: [intentNote()], usage }),
+    );
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, workspace, worker, verifiers }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("succeeded");
+    expect(worker.requests).toHaveLength(2);
+    expect(intentVerifier.calls).toBe(1);
+    expect(workspace.acceptCalls).toBe(1);
+
+    const secondAttempt = verdictEvents(store).filter((event) => event.attemptNo === 2);
+    expect(secondAttempt.map((event) => event.verdict?.layer)).toEqual([
+      "mec",
+      "scope",
+      "intent",
+    ]);
+    for (const event of secondAttempt) {
+      expect(event.feedbackToWorker).toBeNull();
+    }
+    expect(secondAttempt[1]!.violations).toHaveLength(1);
+    expect(secondAttempt[1]!.passed).toBe(false);
+    expect(secondAttempt[2]!.passed).toBe(true);
+    expect(secondAttempt[2]!.verdict?.reasons.map((reason) => reason.code)).toEqual([
+      "intent_note",
+    ]);
+    expect(secondAttempt[2]!.usage).toEqual(usage);
+    expect(secondAttempt[0]!.usage).toBeUndefined();
+    expect(secondAttempt[1]!.usage).toBeUndefined();
+  });
+
+  it("可疑仲裁不通过转 needs_human/suspicious_unresolved", async () => {
+    const store = new FakeStore();
+    const worker = new FakeWorker(() => patchResponse());
+    const suspicious = suspiciousScope("scope-new-any");
+    const { verifiers } = chain(
+      pass("mec"),
+      suspicious,
+      (req) => outcome(req, "intent", "fail", { reasons: [intentFailed("改动了无关逻辑")] }),
+    );
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, worker, verifiers }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("needs_human");
+    expect(worker.requests).toHaveLength(2);
+
+    const intentEvent = verdictEvents(store).find(
+      (event) => event.attemptNo === 2 && event.verdict?.layer === "intent",
+    );
+    expect(intentEvent?.feedbackToWorker).toContain("intent_failed");
+
+    const finished = taskFinishedEvents(store)[0]!;
+    expect(finished.taskStopReason).toBe("suspicious_unresolved");
+    expect(finished.attempts).toBe(2);
+    expect(finished.acceptedPatchIds).toEqual([]);
+  });
+
+  it("可疑仲裁时意图不可用转 needs_human/infrastructure_error，不写意图事件", async () => {
+    const store = new FakeStore();
+    const worker = new FakeWorker(() => patchResponse());
+    const suspicious = suspiciousScope("scope-ignore-comment");
+    const { verifiers } = chain(pass("mec"), suspicious, () => ({
+      ok: false,
+      error: { code: "check_unavailable", message: "模型超时" },
+    }));
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, worker, verifiers }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("needs_human");
+    expect(result.value.stopReason).toBe("infrastructure_error");
+
+    const secondAttempt = verdictEvents(store).filter((event) => event.attemptNo === 2);
+    expect(secondAttempt.map((event) => event.verdict?.layer)).toEqual(["mec", "scope"]);
+    expect(secondAttempt.every((event) => event.feedbackToWorker === null)).toBe(true);
+
+    const finished = taskFinishedEvents(store)[0]!;
+    expect(finished.taskStopReason).toBe("infrastructure_error");
+    expect(runStoppedEvent(store)?.stopReason).toBe("infrastructure_error");
+  });
+
+  it("可疑签名每次变化时尝试耗尽转 needs_human/suspicious_unresolved，不跑意图", async () => {
+    const store = new FakeStore();
+    const worker = new FakeWorker(() => patchResponse());
+    const ids = ["scope-skip-marker", "scope-weakened-assertion", "scope-new-any"];
+    const { verifiers, intentVerifier } = chain(
+      pass("mec"),
+      (req, index) => suspiciousScope(ids[index]!)(req, index),
+      pass("intent"),
+    );
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, worker, verifiers }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("needs_human");
+    expect(worker.requests).toHaveLength(3);
+    expect(intentVerifier.calls).toBe(0);
+
+    const finished = taskFinishedEvents(store)[0]!;
+    expect(finished.taskStopReason).toBe("suspicious_unresolved");
+    expect(finished.attempts).toBe(3);
+  });
+});
+
+describe("supervisor: 意图层路由", () => {
+  it("意图不通过退回并携带反馈，次轮通过", async () => {
+    const store = new FakeStore();
+    const worker = new FakeWorker(() => patchResponse());
+    const { verifiers } = chain(pass("mec"), pass("scope"), (req, index) =>
+      index === 0
+        ? outcome(req, "intent", "fail", { reasons: [intentFailed()] })
+        : outcome(req, "intent", "pass"),
+    );
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, worker, verifiers }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("succeeded");
+    expect(worker.requests).toHaveLength(2);
+    expect(worker.requests[1]!.feedback.join(" ")).toContain("intent_failed");
+
+    const firstAttempt = verdictEvents(store).filter((event) => event.attemptNo === 1);
+    expect(firstAttempt.map((event) => event.verdict?.layer)).toEqual([
+      "mec",
+      "scope",
+      "intent",
+    ]);
+    expect(firstAttempt[0]!.feedbackToWorker).toBeNull();
+    expect(firstAttempt[1]!.feedbackToWorker).toBeNull();
+    expect(firstAttempt[2]!.feedbackToWorker).toContain("intent_failed");
+  });
+
+  it("意图同签名连续两次转 needs_human/intent_unresolved", async () => {
+    const store = new FakeStore();
+    const worker = new FakeWorker(() => patchResponse());
+    const { verifiers, intentVerifier } = chain(
+      pass("mec"),
+      pass("scope"),
+      (req) => outcome(req, "intent", "fail", { reasons: [intentFailed()] }),
+    );
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, worker, verifiers }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("needs_human");
+    expect(worker.requests).toHaveLength(2);
+    expect(intentVerifier.calls).toBe(2);
+
+    const finished = taskFinishedEvents(store)[0]!;
+    expect(finished.taskStopReason).toBe("intent_unresolved");
+    expect(finished.attempts).toBe(2);
+  });
+
+  it("意图失败但签名被机械层重置时按尝试耗尽转 intent_unresolved", async () => {
+    const store = new FakeStore();
+    const worker = new FakeWorker(() => patchResponse());
+    const { verifiers } = chain(
+      (req, index) =>
+        index === 1
+          ? outcome(req, "mec", "fail", { reasons: [remaining(TASK_ID, "TS2345")] })
+          : outcome(req, "mec", "pass"),
+      pass("scope"),
+      (req) => outcome(req, "intent", "fail", { reasons: [intentFailed()] }),
+    );
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, worker, verifiers }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("needs_human");
+    expect(worker.requests).toHaveLength(3);
+
+    const finished = taskFinishedEvents(store)[0]!;
+    expect(finished.taskStopReason).toBe("intent_unresolved");
+    expect(finished.attempts).toBe(3);
+  });
+});
+
+describe("supervisor: 备注与用量", () => {
+  it("通过带备注时任务成功，反馈与失败摘要为空，备注只留在判定事件", async () => {
+    const store = new FakeStore();
+    const note = "命名可以更清楚（src/a.ts）";
+    const { verifiers } = chain(
+      pass("mec"),
+      pass("scope"),
+      (req) => outcome(req, "intent", "pass", { reasons: [intentNote(note)] }),
+    );
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, worker: new FakeWorker(() => patchResponse()), verifiers }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("succeeded");
+    expect(result.value.stopReason).toBe("queue_empty");
+
+    for (const event of verdictEvents(store)) {
+      expect(event.feedbackToWorker).toBeNull();
+      expect(event.errorSummary).toBe("");
+    }
+    const intentEvent = verdictEvents(store)[2]!;
+    expect(intentEvent.verdict?.reasons.map((reason) => reason.code)).toEqual(["intent_note"]);
+
+    expect(JSON.stringify(store.events.find((event) => event.kind === "run.stopped"))).not.toContain(note);
+    expect(JSON.stringify(taskFinishedEvents(store)[0])).not.toContain(note);
+  });
+
+  it("usage 仅出现在意图层事件", async () => {
+    const store = new FakeStore();
+    const usage: EventUsage = { inputTokens: 10, outputTokens: 4, costUsd: 0.01 };
+    const { verifiers } = chain(pass("mec"), pass("scope"), (req) =>
+      outcome(req, "intent", "pass", { usage }),
+    );
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, worker: new FakeWorker(() => patchResponse()), verifiers }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    const events = verdictEvents(store);
+    expect(events[0]!.usage).toBeUndefined();
+    expect(events[1]!.usage).toBeUndefined();
+    expect(events[2]!.usage).toEqual(usage);
+  });
+});
+
+describe("supervisor: 基础设施与执行方", () => {
+  it("worker 返回 blocked 时任务 needs_human/worker_blocked，不跑判定链", async () => {
+    const store = new FakeStore();
+    const worker = new FakeWorker(() => ({ kind: "blocked", reason: "需要人确认接口契约" }));
+    const { verifiers, mecVerifier } = chain();
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, worker, verifiers }),
       input(),
     );
 
@@ -375,83 +837,15 @@ describe("supervisor: 路由", () => {
     expect(result.value.status).toBe("needs_human");
     expect(result.value.counts.needsHuman).toBe(1);
     expect(worker.requests).toHaveLength(1);
-    expect(verifier.calls).toBe(0);
+    expect(mecVerifier.calls).toBe(0);
 
-    const finished = store.events.find((event) => event.kind === "task.finished");
-    if (finished?.kind === "task.finished") {
-      expect(finished.taskStopReason).toBe("worker_blocked");
-    }
-  });
-
-  it("guard 命中时本轮 verdict 为 null，不调用 verifier", async () => {
-    const store = new FakeStore();
-    const verifier = new FakeVerifier(passVerdict);
-    const guard = new FakeGuard(() => ({
-      ok: true,
-      value: {
-        passed: false,
-        violations: [
-          {
-            policyId: "no-new-any",
-            version: "1",
-            severity: "suspicious",
-            message: "新增了类型位置的 any（src/a.ts）",
-            evidenceRef: { kind: "diff", path: EXPECTED_PATCH_ID },
-          },
-        ],
-      },
-    }));
-
-    const result = await runSupervisor(
-      deps({ stateStore: store, worker: new FakeWorker(() => patchResponse()), guard, verifier }),
-      input(),
-    );
-
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    expect(verifier.calls).toBe(0);
-    expect(result.value.status).toBe("failed");
-
-    const verdicts = store.events.filter((event) => event.kind === "verdict.recorded");
-    expect(verdicts).toHaveLength(2);
-    for (const event of verdicts) {
-      if (event.kind !== "verdict.recorded") continue;
-      expect(event.passed).toBe(false);
-      expect(event.verdict).toBeNull();
-      expect(event.violations).toHaveLength(1);
-      expect(event.feedbackToWorker).toContain("any");
-    }
-  });
-
-  it("verdict 含 change_outside_target_files 时转 needs_human/out_of_scope_change 且不重试", async () => {
-    const store = new FakeStore();
-    const worker = new FakeWorker(() => patchResponse());
-    const verifier = new FakeVerifier((req) =>
-      failVerdict(req, [
-        { code: "change_outside_target_files", detail: "目标文件外有改动: src/b.ts" },
-      ]),
-    );
-
-    const result = await runSupervisor(
-      deps({ stateStore: store, worker, verifier }),
-      input(),
-    );
-
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    expect(result.value.status).toBe("needs_human");
-    expect(worker.requests).toHaveLength(1);
-
-    const finished = store.events.find((event) => event.kind === "task.finished");
-    if (finished?.kind === "task.finished") {
-      expect(finished.taskStopReason).toBe("out_of_scope_change");
-      expect(finished.attempts).toBe(1);
-    }
+    const finished = taskFinishedEvents(store)[0]!;
+    expect(finished.taskStopReason).toBe("worker_blocked");
   });
 });
 
 describe("supervisor: 以 diff 为准的改动文件", () => {
-  it("worker 自报只改目标文件、diff 实际改动目标外文件时判 change_outside_target_files 且不验收", async () => {
+  it("worker 自报只改目标文件、diff 实际改动目标外文件时事件以 diff 为准", async () => {
     const store = new FakeStore();
     const workspace = new FakeWorkspace();
     const diff = [
@@ -469,10 +863,22 @@ describe("supervisor: 以 diff 为准的改动文件", () => {
       "+export const other = 1;",
     ].join("\n");
     const worker = new FakeWorker(() => ({ kind: "patch", diff, changedFiles: [TASK_ID] }));
-    const verifier = createVerifierMech({ runner: new FakeRunner() });
+    const { verifiers } = chain(
+      pass("mec"),
+      (req) =>
+        outcome(req, "scope", "fail", {
+          violations: [
+            policyHit("scope-change-outside-allowed", "out_of_scope", "改动允许范围外路径（src/other.ts）"),
+          ],
+          reasons: [
+            { code: "change_outside_target_files", detail: "目标文件外有改动: src/other.ts" },
+          ],
+        }),
+      pass("intent"),
+    );
 
     const result = await runSupervisor(
-      deps({ stateStore: store, workspace, worker, verifier }),
+      deps({ stateStore: store, workspace, worker, verifiers }),
       input(),
     );
 
@@ -480,24 +886,9 @@ describe("supervisor: 以 diff 为准的改动文件", () => {
     if (!result.ok) return;
     expect(result.value.status).toBe("needs_human");
     expect(workspace.acceptCalls).toBe(0);
-    expect(worker.requests).toHaveLength(1);
 
-    const recorded = store.events.find((event) => event.kind === "verdict.recorded");
-    expect(recorded).toMatchObject({
-      kind: "verdict.recorded",
-      changedFiles: [TASK_ID, "src/other.ts"],
-    });
-    if (recorded?.kind === "verdict.recorded") {
-      expect(recorded.verdict?.reasons.map((reason) => reason.code)).toContain(
-        "change_outside_target_files",
-      );
-    }
-
-    const finished = store.events.find((event) => event.kind === "task.finished");
-    if (finished?.kind === "task.finished") {
-      expect(finished.taskStopReason).toBe("out_of_scope_change");
-      expect(finished.acceptedPatchIds).toEqual([]);
-    }
+    const recorded = verdictEvents(store)[0]!;
+    expect(recorded.changedFiles).toEqual([TASK_ID, "src/other.ts"]);
   });
 });
 
@@ -530,38 +921,6 @@ function remainingFor(taskId: string, code: string): VerdictReason {
   };
 }
 
-function taskVerdict(
-  taskId: string,
-  attemptNo: number,
-  outcome: "pass" | "fail",
-  reasons: VerdictReason[] = [],
-): Verdict {
-  return {
-    layer: "mec",
-    outcome,
-    taskId,
-    attemptNo,
-    patchId: "sha256:placeholder",
-    reasons,
-    evidenceRefs: [{ kind: "diff", path: "sha256:placeholder" }],
-    at: "2026-01-01T00:00:00.000Z",
-  };
-}
-
-function passTaskVerdict(req: VerifyRequest): Result<VerifierOutcome, VerifierError> {
-  return { ok: true, value: { verdict: taskVerdict(req.taskId, req.attemptNo, "pass"), violations: [] } };
-}
-
-function failTaskVerdict(
-  req: VerifyRequest,
-  reasons: VerdictReason[],
-): Result<VerifierOutcome, VerifierError> {
-  return {
-    ok: true,
-    value: { verdict: taskVerdict(req.taskId, req.attemptNo, "fail", reasons), violations: [] },
-  };
-}
-
 function baselineRunner(files: string[]): FakeRunner {
   return new FakeRunner((spec) =>
     spec.cwd === repoRoot
@@ -570,34 +929,16 @@ function baselineRunner(files: string[]): FakeRunner {
   );
 }
 
-type TaskStartedEvent = Extract<Event, { kind: "task.started" }>;
-type TaskFinishedEvent = Extract<Event, { kind: "task.finished" }>;
-type RunStoppedEvent = Extract<Event, { kind: "run.stopped" }>;
-
-function taskStartedEvents(store: FakeStore): TaskStartedEvent[] {
-  return store.events.filter((event): event is TaskStartedEvent => event.kind === "task.started");
-}
-
-function taskFinishedEvents(store: FakeStore): TaskFinishedEvent[] {
-  return store.events.filter(
-    (event): event is TaskFinishedEvent => event.kind === "task.finished",
-  );
-}
-
-function runStoppedEvent(store: FakeStore): RunStoppedEvent | undefined {
-  return store.events.find((event): event is RunStoppedEvent => event.kind === "run.stopped");
-}
-
 describe("supervisor: 多任务串行", () => {
-  it("按 taskOrder 顺序逐个处理三个任务，每个任务首轮通过", async () => {
+  it("按 taskOrder 顺序逐个处理三个任务，每个任务三层通过", async () => {
     const store = new FakeStore();
     const files = ["src/a.ts", "src/b.ts", "src/c.ts"];
     const runner = baselineRunner(files);
     const worker = new FakeWorker((req) => patchFor(req.taskId));
-    const verifier = new FakeVerifier(passTaskVerdict);
+    const { verifiers } = chain();
 
     const result = await runSupervisor(
-      deps({ stateStore: store, runner, worker, verifier }),
+      deps({ stateStore: store, runner, worker, verifiers }),
       input(),
     );
 
@@ -612,6 +953,7 @@ describe("supervisor: 多任务串行", () => {
     expect(store.events.map((event) => event.seq)).toEqual(
       store.events.map((_, index) => index + 1),
     );
+    expect(verdictEvents(store)).toHaveLength(9);
 
     const stopped = runStoppedEvent(store);
     expect(stopped?.status).toBe("succeeded");
@@ -624,14 +966,14 @@ describe("supervisor: 多任务串行", () => {
     const files = ["src/a.ts", "src/b.ts", "src/c.ts"];
     const runner = baselineRunner(files);
     const worker = new FakeWorker((req) => patchFor(req.taskId));
-    const verifier = new FakeVerifier((req) =>
+    const { verifiers } = chain((req) =>
       req.taskId === "src/b.ts"
-        ? failTaskVerdict(req, [remainingFor(req.taskId, "TS2322")])
-        : passTaskVerdict(req),
+        ? outcome(req, "mec", "fail", { reasons: [remainingFor(req.taskId, "TS2322")] })
+        : outcome(req, "mec", "pass"),
     );
 
     const result = await runSupervisor(
-      deps({ stateStore: store, runner, worker, verifier }),
+      deps({ stateStore: store, runner, worker, verifiers }),
       input(),
     );
 
@@ -640,7 +982,6 @@ describe("supervisor: 多任务串行", () => {
     expect(result.value.status).toBe("failed");
     expect(result.value.counts).toEqual({ succeeded: 2, failed: 1, needsHuman: 0, pending: 0 });
 
-    // src/b.ts 同错连续两次放弃，但 src/c.ts 仍被执行。
     expect(worker.requests.map((req) => req.taskId)).toEqual([
       "src/a.ts",
       "src/b.ts",
@@ -677,10 +1018,9 @@ describe("supervisor: 终检兜底", () => {
             },
           },
     );
-    const verifier = new FakeVerifier(passVerdict);
 
     const result = await runSupervisor(
-      deps({ stateStore: store, runner, verifier }),
+      deps({ stateStore: store, runner }),
       input(),
     );
 
@@ -702,10 +1042,9 @@ describe("supervisor: 终检兜底", () => {
         ? { ok: true, value: { exitCode: 1, stdout: BASELINE_OUTPUT, stderr: "" } }
         : { ok: false, error: { code: "spawn_failed", message: "tsc 起不来" } },
     );
-    const verifier = new FakeVerifier(passVerdict);
 
     const result = await runSupervisor(
-      deps({ stateStore: store, runner, verifier }),
+      deps({ stateStore: store, runner }),
       input(),
     );
 
@@ -727,14 +1066,14 @@ describe("supervisor: 聚合优先级", () => {
     const worker = new FakeWorker((req) =>
       req.taskId === "src/a.ts" ? { kind: "blocked", reason: "需要人确认" } : patchFor(req.taskId),
     );
-    const verifier = new FakeVerifier((req) =>
+    const { verifiers } = chain((req) =>
       req.taskId === "src/b.ts"
-        ? failTaskVerdict(req, [remainingFor(req.taskId, "TS2322")])
-        : passTaskVerdict(req),
+        ? outcome(req, "mec", "fail", { reasons: [remainingFor(req.taskId, "TS2322")] })
+        : outcome(req, "mec", "pass"),
     );
 
     const result = await runSupervisor(
-      deps({ stateStore: new FakeStore(), runner: baselineRunner(files), worker, verifier }),
+      deps({ stateStore: new FakeStore(), runner: baselineRunner(files), worker, verifiers }),
       input(),
     );
 
@@ -749,10 +1088,9 @@ describe("supervisor: 聚合优先级", () => {
     const worker = new FakeWorker((req) =>
       req.taskId === "src/a.ts" ? { kind: "blocked", reason: "需要人确认" } : patchFor(req.taskId),
     );
-    const verifier = new FakeVerifier(passTaskVerdict);
 
     const result = await runSupervisor(
-      deps({ stateStore: new FakeStore(), runner: baselineRunner(files), worker, verifier }),
+      deps({ stateStore: new FakeStore(), runner: baselineRunner(files), worker }),
       input(),
     );
 
@@ -765,14 +1103,14 @@ describe("supervisor: 聚合优先级", () => {
   it("failed 与 succeeded 并存时取 failed", async () => {
     const files = ["src/a.ts", "src/b.ts"];
     const worker = new FakeWorker((req) => patchFor(req.taskId));
-    const verifier = new FakeVerifier((req) =>
+    const { verifiers } = chain((req) =>
       req.taskId === "src/a.ts"
-        ? failTaskVerdict(req, [remainingFor(req.taskId, "TS2322")])
-        : passTaskVerdict(req),
+        ? outcome(req, "mec", "fail", { reasons: [remainingFor(req.taskId, "TS2322")] })
+        : outcome(req, "mec", "pass"),
     );
 
     const result = await runSupervisor(
-      deps({ stateStore: new FakeStore(), runner: baselineRunner(files), worker, verifier }),
+      deps({ stateStore: new FakeStore(), runner: baselineRunner(files), worker, verifiers }),
       input(),
     );
 
@@ -846,7 +1184,10 @@ class FailingEventStore implements StateStore {
 }
 
 describe("supervisor: 基础设施错误", () => {
-  function expectInfrastructureStop(store: { events: Event[] }, result: Awaited<ReturnType<typeof runSupervisor>>): void {
+  function expectInfrastructureStop(
+    store: { events: Event[] },
+    result: Awaited<ReturnType<typeof runSupervisor>>,
+  ): void {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.value.status).toBe("needs_human");
@@ -884,16 +1225,32 @@ describe("supervisor: 基础设施错误", () => {
     expectInfrastructureStop(store, result);
   });
 
-  it("verifier.verify 出错 → needs_human/infrastructure_error，run 停机", async () => {
+  it("机械层判定器出错 → needs_human/infrastructure_error，不写判定事件", async () => {
     const store = new FakeStore();
-    const verifier = new FakeVerifier(() => ({
+    const { verifiers } = chain(() => ({
       ok: false,
       error: { code: "check_unavailable", message: "tsc 不可用" },
     }));
 
-    const result = await runSupervisor(deps({ stateStore: store, verifier }), input());
+    const result = await runSupervisor(deps({ stateStore: store, verifiers }), input());
 
     expectInfrastructureStop(store, result);
+    expect(verdictEvents(store)).toHaveLength(0);
+  });
+
+  it("范围层判定器出错时只写已执行的机械层事件，run 停机", async () => {
+    const store = new FakeStore();
+    const { verifiers } = chain(pass("mec"), () => ({
+      ok: false,
+      error: { code: "parse_failed", message: "diff 不可解析" },
+    }));
+
+    const result = await runSupervisor(deps({ stateStore: store, verifiers }), input());
+
+    expectInfrastructureStop(store, result);
+    const events = verdictEvents(store);
+    expect(events.map((event) => event.verdict?.layer)).toEqual(["mec"]);
+    expect(events[0]!.feedbackToWorker).toBeNull();
   });
 
   it("事件写入失败 → needs_human/infrastructure_error，run 停机", async () => {
@@ -911,8 +1268,8 @@ describe("supervisor: 放弃顺序", () => {
     const files = ["src/a.ts", "src/b.ts"];
     const worker = new FakeWorker((req) => patchFor(req.taskId));
     const codes = ["TS2322", "TS2345"];
-    const verifier = new FakeVerifier((req, index) =>
-      failTaskVerdict(req, [remainingFor(req.taskId, codes[index % 2]!)]),
+    const { verifiers } = chain((req, index) =>
+      outcome(req, "mec", "fail", { reasons: [remainingFor(req.taskId, codes[index % 2]!)] }),
     );
 
     const result = await runSupervisor(
@@ -920,7 +1277,7 @@ describe("supervisor: 放弃顺序", () => {
         stateStore: store,
         runner: baselineRunner(files),
         worker,
-        verifier,
+        verifiers,
       }),
       input(),
     );
@@ -941,5 +1298,3 @@ describe("supervisor: 放弃顺序", () => {
     });
   });
 });
-
-

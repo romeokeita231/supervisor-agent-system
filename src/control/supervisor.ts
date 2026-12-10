@@ -14,11 +14,12 @@ import type {
   StopReason,
   TaskState,
 } from "../contracts/state";
-import type { Verdict } from "../contracts/verdict";
+import type { TaskPlan, TaskStatus, TaskStopReason } from "../contracts/task";
+import type { Verdict, VerdictLayer, VerifierOutcome } from "../contracts/verdict";
 import { groupByFile } from "../jobs/grouper";
 import { parseIntakeOutput, runIntake } from "../jobs/intake";
-import { parseChangedFilesFromDiff, type Guard } from "./guard";
-import type { Verifier } from "./verifier-mech";
+import { parseChangedFilesFromDiff } from "./guard";
+import type { Verifier, VerifyRequest } from "./verifier-mech";
 
 export interface SupervisorConfig {
   autonomy: Autonomy;
@@ -32,8 +33,7 @@ export interface SupervisorDeps {
   workspace: WorkspacePort;
   worker: WorkerPort;
   runner: CommandRunner;
-  guard: Guard;
-  verifier: Verifier;
+  verifiers: Verifier[];
   config: SupervisorConfig;
 }
 
@@ -55,6 +55,23 @@ export type SupervisorError =
   | { code: "baseline_intake_failed"; message: string }
   | { code: "workspace_open_failed"; message: string }
   | { code: "state_store_failed"; message: string };
+
+interface CheckedLayer {
+  layer: VerdictLayer;
+  outcome: VerifierOutcome;
+}
+
+type ChainDecision =
+  | { kind: "accept" }
+  | { kind: "retry"; layer: VerdictLayer; messages: string[] }
+  | {
+      kind: "stop";
+      layer: VerdictLayer;
+      status: TaskStatus;
+      stopReason: TaskStopReason;
+      messages: string[];
+    }
+  | { kind: "infra"; message: string };
 
 function nowIso(): IsoTimestamp {
   return new Date().toISOString();
@@ -79,12 +96,154 @@ function verdictSignature(verdict: Verdict): string {
   return [...parts].sort().join("|");
 }
 
-function guardSignature(violations: PolicyHit[]): string {
-  return [...new Set(violations.map((hit) => `policy:${hit.policyId}`))].sort().join("|");
+function mecSignature(outcome: VerifierOutcome): string {
+  return `mec|${verdictSignature(outcome.verdict)}`;
+}
+
+function scopeSignature(violations: PolicyHit[]): string {
+  const policies = new Set<string>();
+  for (const hit of violations) {
+    if (hit.severity === "suspicious") {
+      policies.add(`policy:${hit.policyId}`);
+    }
+  }
+  return `scope|${[...policies].sort().join("|")}`;
+}
+
+function intentSignature(): string {
+  return "intent|reason:intent_failed";
 }
 
 function verdictFeedback(verdict: Verdict): string[] {
   return verdict.reasons.map((reason) => `${reason.code}: ${reason.detail}`);
+}
+
+function trackSignature(task: TaskState, signature: string): void {
+  if (signature === task.lastErrorSignature) {
+    task.consecutiveSameErrorCount += 1;
+  } else {
+    task.lastErrorSignature = signature;
+    task.consecutiveSameErrorCount = 1;
+  }
+}
+
+async function runChain(
+  verifiers: Verifier[],
+  request: VerifyRequest,
+  task: TaskState,
+  config: SupervisorConfig,
+): Promise<{ checked: CheckedLayer[]; decision: ChainDecision }> {
+  const checked: CheckedLayer[] = [];
+  const lastAttempt = task.attemptCount >= config.maxAttemptsPerTask;
+  let arbitration = false;
+
+  for (const verifier of verifiers) {
+    const verified = await verifier.verify(request);
+    if (!verified.ok) {
+      return {
+        checked,
+        decision: {
+          kind: "infra",
+          message: `${verifier.layer}.verify: ${verified.error.message}`,
+        },
+      };
+    }
+
+    const outcome = verified.value;
+    checked.push({ layer: verifier.layer, outcome });
+
+    if (verifier.layer === "mec") {
+      if (outcome.verdict.outcome === "pass") continue;
+      const messages = verdictFeedback(outcome.verdict);
+      trackSignature(task, mecSignature(outcome));
+      if (task.consecutiveSameErrorCount >= config.maxConsecutiveSameError) {
+        return {
+          checked,
+          decision: { kind: "stop", layer: "mec", status: "failed", stopReason: "same_error_twice", messages },
+        };
+      }
+      if (lastAttempt) {
+        return {
+          checked,
+          decision: { kind: "stop", layer: "mec", status: "failed", stopReason: "max_attempts", messages },
+        };
+      }
+      return { checked, decision: { kind: "retry", layer: "mec", messages } };
+    }
+
+    if (verifier.layer === "scope") {
+      if (outcome.violations.some((hit) => hit.severity === "out_of_scope")) {
+        return {
+          checked,
+          decision: {
+            kind: "stop",
+            layer: "scope",
+            status: "needs_human",
+            stopReason: "out_of_scope_change",
+            messages: verdictFeedback(outcome.verdict),
+          },
+        };
+      }
+
+      const suspicious = outcome.violations.some((hit) => hit.severity === "suspicious");
+      if (!suspicious) continue;
+
+      trackSignature(task, scopeSignature(outcome.violations));
+      const messages = verdictFeedback(outcome.verdict);
+      if (task.consecutiveSameErrorCount >= config.maxConsecutiveSameError) {
+        arbitration = true;
+        continue;
+      }
+      if (lastAttempt) {
+        return {
+          checked,
+          decision: {
+            kind: "stop",
+            layer: "scope",
+            status: "needs_human",
+            stopReason: "suspicious_unresolved",
+            messages,
+          },
+        };
+      }
+      return { checked, decision: { kind: "retry", layer: "scope", messages } };
+    }
+
+    if (outcome.verdict.outcome === "pass") {
+      return { checked, decision: { kind: "accept" } };
+    }
+
+    const messages = verdictFeedback(outcome.verdict);
+    if (arbitration) {
+      return {
+        checked,
+        decision: {
+          kind: "stop",
+          layer: "intent",
+          status: "needs_human",
+          stopReason: "suspicious_unresolved",
+          messages,
+        },
+      };
+    }
+
+    trackSignature(task, intentSignature());
+    if (task.consecutiveSameErrorCount >= config.maxConsecutiveSameError || lastAttempt) {
+      return {
+        checked,
+        decision: {
+          kind: "stop",
+          layer: "intent",
+          status: "needs_human",
+          stopReason: "intent_unresolved",
+          messages,
+        },
+      };
+    }
+    return { checked, decision: { kind: "retry", layer: "intent", messages } };
+  }
+
+  return { checked, decision: { kind: "accept" } };
 }
 
 function buildBaseline(diagnostics: BaselineDiagnostics["diagnostics"]): BaselineDiagnostics {
@@ -177,6 +336,44 @@ export async function runSupervisor(
   const emit = async (event: Event): Promise<boolean> => (await deps.stateStore.appendEvent(event)).ok;
   const persist = async (): Promise<boolean> => (await deps.stateStore.write(state)).ok;
 
+  const emitChain = async (
+    checked: CheckedLayer[],
+    decision: ChainDecision,
+    plan: TaskPlan,
+    attemptNo: number,
+    patch: Patch,
+  ): Promise<boolean> => {
+    const decidingLayer =
+      decision.kind === "retry" || decision.kind === "stop" ? decision.layer : null;
+    const decidingFeedback =
+      decision.kind === "retry" || decision.kind === "stop"
+        ? decision.messages.join("; ")
+        : null;
+
+    for (const { layer, outcome } of checked) {
+      const verdict = outcome.verdict;
+      const passed = verdict.outcome === "pass";
+      const event: Event = {
+        ...nextBase(),
+        kind: "verdict.recorded",
+        taskId: plan.taskId,
+        attemptNo,
+        passed,
+        verdict,
+        violations: outcome.violations,
+        errorSummary: passed ? "" : verdictFeedback(verdict).join("; "),
+        changedFiles: patch.changedFiles,
+        feedbackToWorker: layer === decidingLayer ? decidingFeedback : null,
+        evidenceRefs: verdict.evidenceRefs,
+        ...(layer === "intent" && outcome.usage !== undefined ? { usage: outcome.usage } : {}),
+      };
+      if (!(await emit(event))) {
+        return false;
+      }
+    }
+    return true;
+  };
+
   const runStarted: Event = {
     ...nextBase(),
     kind: "run.started",
@@ -268,70 +465,38 @@ export async function runSupervisor(
         break;
       }
 
-      const guarded = await deps.guard.check({ taskId: plan.taskId, attemptNo, patch, plan });
-      if (!guarded.ok) {
-        infrastructureError = `guard.check: ${guarded.error.message}`;
+      const request: VerifyRequest = {
+        taskId: plan.taskId,
+        attemptNo,
+        patch,
+        plan,
+        baseline: state.baseline,
+        cwd: handle.worktreeRoot,
+        command: { ...deps.config.command, cwd: handle.worktreeRoot },
+      };
+      const { checked, decision } = await runChain(
+        deps.verifiers,
+        request,
+        task,
+        deps.config,
+      );
+
+      if (decision.kind === "infra") {
+        infrastructureError = decision.message;
+        await emitChain(checked, decision, plan, attemptNo, patch);
         task.status = "needs_human";
         task.taskStopReason = "infrastructure_error";
         break;
       }
 
-      let passed = false;
-      let violations: PolicyHit[] = guarded.value.violations;
-      let verdict: Verdict | null = null;
-      let failureMessages: string[] = [];
-      let signature = "";
-
-      if (!guarded.value.passed) {
-        failureMessages = violations.map((hit) => hit.message);
-        signature = guardSignature(violations);
-      } else {
-        const verified = await deps.verifier.verify({
-          taskId: plan.taskId,
-          attemptNo,
-          patch,
-          plan,
-          baseline: state.baseline,
-          cwd: handle.worktreeRoot,
-          command: { ...deps.config.command, cwd: handle.worktreeRoot },
-        });
-        if (!verified.ok) {
-          infrastructureError = `verifier.verify: ${verified.error.message}`;
-          task.status = "needs_human";
-          task.taskStopReason = "infrastructure_error";
-          break;
-        }
-        violations = [];
-        verdict = verified.value.verdict;
-        passed = verdict.outcome === "pass";
-        if (!passed) {
-          failureMessages = verdictFeedback(verdict);
-          signature = verdictSignature(verdict);
-        }
-      }
-
-      const feedbackToWorker = passed ? null : failureMessages.join("; ");
-      const verdictEvent: Event = {
-        ...nextBase(),
-        kind: "verdict.recorded",
-        taskId: plan.taskId,
-        attemptNo,
-        passed,
-        verdict,
-        violations,
-        errorSummary: passed ? "" : failureMessages.join("; "),
-        changedFiles: patch.changedFiles,
-        feedbackToWorker,
-        evidenceRefs: verdict === null ? violations.map((hit) => hit.evidenceRef) : verdict.evidenceRefs,
-      };
-      if (!(await emit(verdictEvent))) {
+      if (!(await emitChain(checked, decision, plan, attemptNo, patch))) {
         infrastructureError = "无法写入 verdict.recorded 事件";
         task.status = "needs_human";
         task.taskStopReason = "infrastructure_error";
         break;
       }
 
-      if (passed) {
+      if (decision.kind === "accept") {
         const accepted = await deps.workspace.acceptPatch(handle, patch);
         if (!accepted.ok) {
           infrastructureError = `workspace.acceptPatch: ${accepted.error.message}`;
@@ -345,31 +510,14 @@ export async function runSupervisor(
         break;
       }
 
-      if (signature === task.lastErrorSignature) {
-        task.consecutiveSameErrorCount += 1;
-      } else {
-        task.lastErrorSignature = signature;
-        task.consecutiveSameErrorCount = 1;
+      if (decision.kind === "retry") {
+        feedback = decision.messages;
+        continue;
       }
 
-      const outOfScope = verdict?.reasons.some(
-        (reason) => reason.code === "change_outside_target_files",
-      );
-      if (outOfScope === true) {
-        task.status = "needs_human";
-        task.taskStopReason = "out_of_scope_change";
-        finished = true;
-      } else if (task.consecutiveSameErrorCount >= deps.config.maxConsecutiveSameError) {
-        task.status = "failed";
-        task.taskStopReason = "same_error_twice";
-        finished = true;
-      } else if (task.attemptCount >= deps.config.maxAttemptsPerTask) {
-        task.status = "failed";
-        task.taskStopReason = "max_attempts";
-        finished = true;
-      } else {
-        feedback = failureMessages;
-      }
+      task.status = decision.status;
+      task.taskStopReason = decision.stopReason;
+      finished = true;
     }
 
     if (infrastructureError !== null) {
