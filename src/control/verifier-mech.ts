@@ -83,17 +83,6 @@ export function createVerifierMech(deps: { runner: CommandRunner }): Verifier {
         });
       }
 
-      const targetFiles = new Set(req.plan.files);
-      const outside = [...new Set(req.patch.changedFiles)].filter(
-        (file) => !targetFiles.has(file),
-      );
-      if (outside.length > 0) {
-        reasons.push({
-          code: "change_outside_target_files",
-          detail: `目标文件外有改动: ${outside.join(", ")}`,
-        });
-      }
-
       const evidenceRefs: EvidenceRef[] = [{ kind: "diff", path: req.patch.patchId }];
       const verdict: Verdict = {
         layer: "mec",

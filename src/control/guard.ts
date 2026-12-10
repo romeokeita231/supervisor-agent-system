@@ -1,21 +1,5 @@
-import type { FilePath, PatchId, PolicyId, TaskId } from "../contracts/ids";
-import type { Patch } from "../contracts/patch";
-import type { GuardResult, Policy, PolicyHit } from "../contracts/policy";
-import type { Result } from "../contracts/result";
-import type { TaskPlan } from "../contracts/task";
-
-export interface GuardRequest {
-  taskId: TaskId;
-  attemptNo: number;
-  patch: Patch;
-  plan: TaskPlan;
-}
-
-export type GuardError = { code: "diff_unparseable"; message: string };
-
-export interface Guard {
-  check(req: GuardRequest): Promise<Result<GuardResult, GuardError>>;
-}
+import type { FilePath, PatchId, PolicyId } from "../contracts/ids";
+import type { Policy, PolicyHit } from "../contracts/policy";
 
 export interface ParsedHunk {
   oldStart: number;
@@ -292,15 +276,6 @@ export function deriveAllowedScope(targetFiles: FilePath[], parsed: ParsedScopeD
   return [...allowed];
 }
 
-function findAddedLine(files: ParsedFile[], predicate: (line: string) => boolean): ParsedFile | null {
-  for (const file of files) {
-    if (file.addedLines.some(predicate)) {
-      return file;
-    }
-  }
-  return null;
-}
-
 function hasTypePositionAny(line: string): boolean {
   const trimmed = line.trim();
   if (trimmed.length === 0) return false;
@@ -349,43 +324,6 @@ function countAssertions(lines: string[]): number {
   return lines.filter((line) => ASSERTION_LINE.test(line)).length;
 }
 
-interface DiffRule {
-  evaluate: (diff: ParsedScopeDiff) => string | null;
-}
-
-const M1_RULES: Record<string, DiffRule> = {
-  "no-new-ts-ignore": {
-    evaluate: (diff) => {
-      const file = findAddedLine(diff.files, (line) =>
-        line.includes("@ts-ignore") || line.includes("@ts-expect-error"),
-      );
-      if (file === null) return null;
-      const path = file.newPath ?? file.oldPath ?? "unknown";
-      return `新增了 @ts-ignore/@ts-expect-error（${path}）`;
-    },
-  },
-  "no-new-any": {
-    evaluate: (diff) => {
-      const file = findTypePositionAny(diff.files);
-      if (file === null) return null;
-      const path = file.newPath ?? file.oldPath ?? "unknown";
-      return `新增了类型位置的 any（${path}）`;
-    },
-  },
-  "no-tsconfig-change": {
-    evaluate: (diff) => {
-      for (const file of diff.files) {
-        for (const path of [file.oldPath, file.newPath]) {
-          if (path !== null && isTsconfig(path)) {
-            return `修改了 tsconfig 文件（${path}）`;
-          }
-        }
-      }
-      return null;
-    },
-  },
-};
-
 interface ScopeFinding {
   message: string;
 }
@@ -397,7 +335,6 @@ interface ScopeContext {
 
 interface ScopeRule {
   policyId: PolicyId;
-  severity: Policy["severity"];
   evaluate: (ctx: ScopeContext) => ScopeFinding[];
 }
 
@@ -408,7 +345,6 @@ function findingMessages(messages: string[]): ScopeFinding[] {
 const SCOPE_RULES: Record<string, ScopeRule> = {
   "scope-delete-allowed-file": {
     policyId: "scope-delete-allowed-file",
-    severity: "out_of_scope",
     evaluate: ({ files, allowed }) =>
       files.flatMap((file) => {
         if (file.newPath === null) {
@@ -433,7 +369,6 @@ const SCOPE_RULES: Record<string, ScopeRule> = {
   },
   "scope-change-outside-allowed": {
     policyId: "scope-change-outside-allowed",
-    severity: "out_of_scope",
     evaluate: ({ files, allowed }) =>
       files.flatMap((file) =>
         findingMessages(
@@ -445,7 +380,6 @@ const SCOPE_RULES: Record<string, ScopeRule> = {
   },
   "scope-tsconfig-change": {
     policyId: "scope-tsconfig-change",
-    severity: "out_of_scope",
     evaluate: ({ files }) =>
       files.flatMap((file) =>
         findingMessages(
@@ -457,7 +391,6 @@ const SCOPE_RULES: Record<string, ScopeRule> = {
   },
   "scope-test-config-change": {
     policyId: "scope-test-config-change",
-    severity: "out_of_scope",
     evaluate: ({ files }) =>
       files.flatMap((file) => {
         const findings: string[] = [];
@@ -477,7 +410,6 @@ const SCOPE_RULES: Record<string, ScopeRule> = {
   },
   "scope-skip-marker": {
     policyId: "scope-skip-marker",
-    severity: "suspicious",
     evaluate: ({ files }) =>
       files.flatMap((file) => {
         if (!file.addedLines.some((line) => SKIP_MARKER.test(line))) return [];
@@ -487,7 +419,6 @@ const SCOPE_RULES: Record<string, ScopeRule> = {
   },
   "scope-weakened-assertion": {
     policyId: "scope-weakened-assertion",
-    severity: "suspicious",
     evaluate: ({ files }) =>
       files.flatMap((file) => {
         const path = file.newPath ?? file.oldPath ?? "unknown";
@@ -503,7 +434,6 @@ const SCOPE_RULES: Record<string, ScopeRule> = {
   },
   "scope-ignore-comment": {
     policyId: "scope-ignore-comment",
-    severity: "suspicious",
     evaluate: ({ files }) =>
       files.flatMap((file) => {
         if (!file.addedLines.some((line) => IGNORE_COMMENT.test(line))) return [];
@@ -513,7 +443,6 @@ const SCOPE_RULES: Record<string, ScopeRule> = {
   },
   "scope-new-any": {
     policyId: "scope-new-any",
-    severity: "suspicious",
     evaluate: ({ files }) => {
       const file = findTypePositionAny(files);
       if (file === null) return [];
@@ -523,7 +452,6 @@ const SCOPE_RULES: Record<string, ScopeRule> = {
   },
   "scope-ci-config": {
     policyId: "scope-ci-config",
-    severity: "record",
     evaluate: ({ files }) =>
       files.flatMap((file) =>
         findingMessages(
@@ -535,7 +463,6 @@ const SCOPE_RULES: Record<string, ScopeRule> = {
   },
   "scope-lint-config": {
     policyId: "scope-lint-config",
-    severity: "record",
     evaluate: ({ files }) =>
       files.flatMap((file) =>
         findingMessages(
@@ -564,7 +491,7 @@ export function evaluateScopeRules(
       hits.push({
         policyId: policy.policyId,
         version: policy.version,
-        severity: rule.severity,
+        severity: policy.severity,
         message: finding.message,
         evidenceRef: { kind: "diff", path: patchId },
       });
@@ -581,35 +508,4 @@ export function parseChangedFilesFromDiff(diff: string): FilePath[] | null {
     .map((file) => file.newPath ?? file.oldPath)
     .filter((path): path is FilePath => path !== null);
   return [...new Set(files)];
-}
-
-export function createGuard(policies: Policy[]): Guard {
-  return {
-    async check(req) {
-      const parsed = parseScopeDiff(req.patch.diff);
-      if (parsed === null) {
-        return {
-          ok: false,
-          error: { code: "diff_unparseable", message: "diff 不含可识别的文件头" },
-        };
-      }
-
-      const violations: PolicyHit[] = [];
-      for (const policy of policies) {
-        const rule = M1_RULES[policy.policyId];
-        if (rule === undefined) continue;
-        const message = rule.evaluate(parsed);
-        if (message === null) continue;
-        violations.push({
-          policyId: policy.policyId,
-          version: policy.version,
-          severity: policy.severity,
-          message,
-          evidenceRef: { kind: "diff", path: req.patch.patchId },
-        });
-      }
-
-      return { ok: true, value: { passed: violations.length === 0, violations } };
-    },
-  };
 }
