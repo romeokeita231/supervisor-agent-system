@@ -3,6 +3,7 @@ import type { Result } from "../contracts/result";
 import type { Verdict, VerdictReason, VerifierOutcome } from "../contracts/verdict";
 import {
   createModelClient,
+  resolveUsage,
   type ChatMessage,
   type ModelClient,
   type ModelClientConfig,
@@ -146,9 +147,10 @@ export function createVerifierIntent(deps: {
         };
       }
 
+      const userPrompt = buildUserPrompt(req);
       const messages: ChatMessage[] = [
         { role: "system", content: SYSTEM_PROMPT },
-        { role: "user", content: buildUserPrompt(req) },
+        { role: "user", content: userPrompt },
       ];
       const result = await client.postChat(messages, {
         temperature: 0,
@@ -177,8 +179,15 @@ export function createVerifierIntent(deps: {
         evidenceRefs: [{ kind: "diff", path: req.patch.patchId }],
         at: new Date().toISOString(),
       };
-      const outcome: VerifierOutcome = { verdict, violations: [] };
-      if (result.value.usage !== undefined) outcome.usage = result.value.usage;
+      const outcome: VerifierOutcome = {
+        verdict,
+        violations: [],
+        usage: resolveUsage(
+          result.value.usage,
+          [SYSTEM_PROMPT, userPrompt].join("\n"),
+          result.value.content,
+        ),
+      };
       return { ok: true, value: outcome };
     },
   };

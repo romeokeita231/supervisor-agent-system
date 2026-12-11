@@ -10,7 +10,8 @@ export type TaskStopReason =
   | "out_of_scope_change"
   | "suspicious_unresolved"
   | "intent_unresolved"
-  | "infrastructure_error";
+  | "infrastructure_error"
+  | "budget_exhausted";
 
 export interface TaskPlan {
   taskId: TaskId;

@@ -194,7 +194,7 @@ const SCOPE_RULES: Record<string, ScopeRule> = {
         }
 
         const path = file.newPath;
-        const firstHunk = file.hunks[0];
+        const firstHunk = file.hunks.at(0);
         if (
           !allowed.has(path) ||
           firstHunk === undefined ||
@@ -337,7 +337,9 @@ export function evaluateScopeRules(
 
   for (const policy of policies) {
     if (policy.appliesTo !== "diff") continue;
-    const rule = SCOPE_RULES[policy.policyId];
+    const rule: ScopeRule | undefined = Object.hasOwn(SCOPE_RULES, policy.policyId)
+      ? SCOPE_RULES[policy.policyId]
+      : undefined;
     if (rule === undefined) continue;
     for (const message of rule.evaluate({ files: parsed.files, allowed })) {
       hits.push({

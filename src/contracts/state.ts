@@ -6,7 +6,13 @@ import type { TaskPlan, TaskStatus, TaskStopReason } from "./task";
 
 export type RunStatus = "running" | "succeeded" | "failed" | "needs_human";
 
-export type StopReason = "queue_empty" | "infrastructure_error";
+export type StopReason = "queue_empty" | "infrastructure_error" | "budget_exhausted";
+
+export interface BudgetState {
+  limit: number | null;
+  usedTokens: number;
+  estimated: boolean;
+}
 
 export interface RunCounts {
   succeeded: number;
@@ -38,6 +44,7 @@ export interface RunState {
   currentTaskId: TaskId | null;
   totalAttempts: number;
   stopReason: StopReason | null;
+  budget?: BudgetState;
   startedAt: IsoTimestamp;
   finishedAt: IsoTimestamp | null;
 }

@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
 import type { BaselineDiagnostics, CommandSpec } from "../contracts/diagnostic";
-import type { Event } from "../contracts/event";
-import type { Autonomy, IsoTimestamp } from "../contracts/ids";
+import type { Event, EventUsage } from "../contracts/event";
+import type { Autonomy, IsoTimestamp, TaskId } from "../contracts/ids";
 import type { ArtifactRef, Patch } from "../contracts/patch";
 import type { PolicyHit } from "../contracts/policy";
 import type { CommandRunner, WorkerPort, WorkspacePort } from "../contracts/ports";
 import type { Result } from "../contracts/result";
 import type {
+  BudgetState,
   RunCounts,
   RunState,
   RunStatus,
@@ -18,6 +19,7 @@ import type { TaskPlan, TaskStatus, TaskStopReason } from "../contracts/task";
 import type { Verdict, VerdictLayer, VerifierOutcome } from "../contracts/verdict";
 import { groupByFile } from "../jobs/grouper";
 import { parseIntakeOutput, runIntake } from "../jobs/intake";
+import { createBudgetLedger } from "./budget";
 import { parseChangedFilesFromDiff } from "./diff";
 import type { Verifier, VerifyRequest } from "./verifier-mech";
 
@@ -26,6 +28,7 @@ export interface SupervisorConfig {
   command: CommandSpec;
   maxAttemptsPerTask: number;
   maxConsecutiveSameError: number;
+  budgetTokens?: number | null;
 }
 
 export interface SupervisorDeps {
@@ -48,6 +51,7 @@ export interface SupervisorOutcome {
   status: RunStatus;
   stopReason: StopReason;
   counts: RunCounts;
+  budget: BudgetState;
   artifact: ArtifactRef | null;
 }
 
@@ -256,9 +260,10 @@ function createOutcome(
   status: RunStatus,
   stopReason: StopReason,
   counts: RunCounts,
+  budget: BudgetState,
   artifact: ArtifactRef | null,
 ): SupervisorOutcome {
-  return { runId, status, stopReason, counts, artifact };
+  return { runId, status, stopReason, counts, budget, artifact };
 }
 
 export async function runSupervisor(
@@ -306,6 +311,8 @@ export async function runSupervisor(
     };
   }
 
+  const ledger = createBudgetLedger(deps.config.budgetTokens ?? null);
+
   const state: RunState = {
     runId: input.runId,
     status: "running",
@@ -318,6 +325,7 @@ export async function runSupervisor(
     currentTaskId: null,
     totalAttempts: 0,
     stopReason: null,
+    budget: ledger.snapshot(),
     startedAt,
     finishedAt: null,
   };
@@ -335,6 +343,41 @@ export async function runSupervisor(
   const nextBase = () => ({ seq: (seq += 1), runId: input.runId, at: nowIso() });
   const emit = async (event: Event): Promise<boolean> => (await deps.stateStore.appendEvent(event)).ok;
   const persist = async (): Promise<boolean> => (await deps.stateStore.write(state)).ok;
+
+  const recordBudget = async (
+    source: "worker" | "intent",
+    usage: EventUsage,
+    taskId: TaskId,
+    attemptNo: number,
+  ): Promise<boolean> => {
+    const { entry } = ledger.record(usage);
+    state.budget = ledger.snapshot();
+    const event: Event = {
+      ...nextBase(),
+      kind: "budget.recorded",
+      taskId,
+      attemptNo,
+      source,
+      inputTokens: entry.inputTokens,
+      outputTokens: entry.outputTokens,
+      ...(entry.costUsd === undefined ? {} : { costUsd: entry.costUsd }),
+      estimated: entry.estimated,
+      usedTokens: entry.usedTokens,
+    };
+    return emit(event);
+  };
+
+  const recordIntentUsage = async (
+    checked: CheckedLayer[],
+    taskId: TaskId,
+    attemptNo: number,
+  ): Promise<boolean> => {
+    for (const { layer, outcome } of checked) {
+      if (layer !== "intent" || outcome.usage === undefined) continue;
+      if (!(await recordBudget("intent", outcome.usage, taskId, attemptNo))) return false;
+    }
+    return true;
+  };
 
   const emitChain = async (
     checked: CheckedLayer[],
@@ -392,6 +435,11 @@ export async function runSupervisor(
 
   let infrastructureError: string | null = null;
 
+  const stopForBudget = (task: TaskState): void => {
+    task.status = "needs_human";
+    task.taskStopReason = "budget_exhausted";
+  };
+
   for (const plan of plans) {
     const task = state.tasks[plan.taskId]!;
     task.status = "running";
@@ -442,7 +490,22 @@ export async function runSupervisor(
         break;
       }
 
+      const workerUsage = proposed.value.usage;
+      if (
+        workerUsage !== undefined &&
+        !(await recordBudget("worker", workerUsage, plan.taskId, attemptNo))
+      ) {
+        infrastructureError = "无法写入 budget.recorded 事件";
+        task.status = "needs_human";
+        task.taskStopReason = "infrastructure_error";
+        break;
+      }
+
       if (proposed.value.kind === "blocked") {
+        if (ledger.isExhausted()) {
+          stopForBudget(task);
+          break;
+        }
         task.status = "needs_human";
         task.taskStopReason = "worker_blocked";
         break;
@@ -489,12 +552,21 @@ export async function runSupervisor(
         break;
       }
 
+      if (!(await recordIntentUsage(checked, plan.taskId, attemptNo))) {
+        infrastructureError = "无法写入 budget.recorded 事件";
+        task.status = "needs_human";
+        task.taskStopReason = "infrastructure_error";
+        break;
+      }
+
       if (!(await emitChain(checked, decision, plan, attemptNo, patch))) {
         infrastructureError = "无法写入 verdict.recorded 事件";
         task.status = "needs_human";
         task.taskStopReason = "infrastructure_error";
         break;
       }
+
+      const exhausted = ledger.isExhausted();
 
       if (decision.kind === "accept") {
         const accepted = await deps.workspace.acceptPatch(handle, patch);
@@ -505,8 +577,17 @@ export async function runSupervisor(
           break;
         }
         task.acceptedPatchIds.push(patch.patchId);
-        task.status = "succeeded";
-        task.taskStopReason = null;
+        if (exhausted) {
+          stopForBudget(task);
+        } else {
+          task.status = "succeeded";
+          task.taskStopReason = null;
+        }
+        break;
+      }
+
+      if (exhausted) {
+        stopForBudget(task);
         break;
       }
 
@@ -545,10 +626,14 @@ export async function runSupervisor(
 
     state.currentTaskId = null;
 
-    if (infrastructureError !== null) {
+    if (infrastructureError !== null || task.taskStopReason === "budget_exhausted") {
       break;
     }
   }
+
+  const budgetExhausted = state.taskOrder.some(
+    (taskId) => state.tasks[taskId]!.taskStopReason === "budget_exhausted",
+  );
 
   let finalCheck = { ran: false, ok: true, errorCount: 0 };
   if (infrastructureError === null) {
@@ -599,16 +684,22 @@ export async function runSupervisor(
   }
 
   const stopReason: StopReason =
-    infrastructureError !== null ? "infrastructure_error" : "queue_empty";
+    infrastructureError !== null
+      ? "infrastructure_error"
+      : budgetExhausted
+        ? "budget_exhausted"
+        : "queue_empty";
   const acceptedPatchIds = state.taskOrder.flatMap(
     (taskId) => state.tasks[taskId]!.acceptedPatchIds,
   );
 
   state.status = status;
   state.stopReason = stopReason;
+  state.budget = ledger.snapshot();
   state.finishedAt = nowIso();
   state.currentTaskId = null;
 
+  const budget = ledger.snapshot();
   const runStopped: Event = {
     ...nextBase(),
     kind: "run.stopped",
@@ -619,10 +710,14 @@ export async function runSupervisor(
     finalCheck,
     acceptedPatchIds,
     artifact,
+    budget: { limit: budget.limit, used: budget.usedTokens, estimated: budget.estimated },
   };
 
   await persist();
   await emit(runStopped);
 
-  return { ok: true, value: createOutcome(input.runId, status, stopReason, counts, artifact) };
+  return {
+    ok: true,
+    value: createOutcome(input.runId, status, stopReason, counts, budget, artifact),
+  };
 }

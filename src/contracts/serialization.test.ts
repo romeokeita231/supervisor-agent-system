@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Diagnostic } from "./diagnostic";
 import type {
+  BudgetEvent,
   Event,
   RunStartedEvent,
   RunStoppedEvent,
@@ -10,7 +11,7 @@ import type {
 } from "./event";
 import type { Patch } from "./patch";
 import type { Policy, PolicyHit } from "./policy";
-import type { RunState, TaskState } from "./state";
+import type { BudgetState, RunState, TaskState } from "./state";
 import type { Verdict, VerdictReason, VerifierOutcome } from "./verdict";
 
 const at = "2026-12-06T00:00:00.000Z";
@@ -240,12 +241,86 @@ const runStopped: RunStoppedEvent = {
   artifact: { kind: "branch", ref: "supervisor/run-1" },
 };
 
+const budgetState: BudgetState = { limit: 20000, usedTokens: 5400, estimated: true };
+
+const unlimitedBudgetState: BudgetState = { limit: null, usedTokens: 800, estimated: false };
+
+const runStateWithBudget: RunState = {
+  ...runState,
+  status: "needs_human",
+  stopReason: "budget_exhausted",
+  budget: budgetState,
+};
+
+const runStateWithUnlimitedBudget: RunState = {
+  ...runState,
+  budget: unlimitedBudgetState,
+};
+
+const budgetExhaustedTaskState: TaskState = {
+  ...taskState,
+  status: "needs_human",
+  taskStopReason: "budget_exhausted",
+};
+
+const workerBudgetRecorded: BudgetEvent = {
+  seq: 6,
+  runId: "run-1",
+  at,
+  kind: "budget.recorded",
+  taskId: "src/a.ts",
+  attemptNo: 1,
+  source: "worker",
+  inputTokens: 1200,
+  outputTokens: 300,
+  costUsd: 0.0021,
+  estimated: false,
+  usedTokens: 1500,
+};
+
+const intentBudgetRecorded: BudgetEvent = {
+  seq: 7,
+  runId: "run-1",
+  at,
+  kind: "budget.recorded",
+  taskId: "src/a.ts",
+  attemptNo: 1,
+  source: "intent",
+  inputTokens: 3100,
+  outputTokens: 80,
+  estimated: true,
+  usedTokens: 4680,
+};
+
+const runStoppedWithBudget: RunStoppedEvent = {
+  seq: 8,
+  runId: "run-1",
+  at,
+  kind: "run.stopped",
+  status: "needs_human",
+  stopReason: "budget_exhausted",
+  counts: { succeeded: 0, failed: 0, needsHuman: 1, pending: 1 },
+  totalAttempts: 2,
+  finalCheck: { ran: true, ok: false, errorCount: 1 },
+  acceptedPatchIds: [],
+  artifact: { kind: "branch", ref: "supervisor/run-1" },
+  budget: { limit: 20000, used: 20100, estimated: true },
+};
+
+const runStoppedWithUnlimitedBudget: RunStoppedEvent = {
+  ...runStopped,
+  seq: 9,
+  budget: { limit: null, used: 800, estimated: false },
+};
+
 const events: Event[] = [
   runStarted,
   taskStarted,
   verdictRecorded,
   taskFinished,
   runStopped,
+  workerBudgetRecorded,
+  intentBudgetRecorded,
 ];
 
 const samples: Array<{ name: string; value: unknown }> = [
@@ -266,6 +341,13 @@ const samples: Array<{ name: string; value: unknown }> = [
   { name: "TaskState(suspicious_unresolved)", value: suspiciousUnresolvedTaskState },
   { name: "TaskState(intent_unresolved)", value: intentUnresolvedTaskState },
   { name: "RunState", value: runState },
+  { name: "BudgetState", value: budgetState },
+  { name: "BudgetState(limit=null)", value: unlimitedBudgetState },
+  { name: "RunState(budget_exhausted)", value: runStateWithBudget },
+  { name: "RunState(limit=null)", value: runStateWithUnlimitedBudget },
+  { name: "TaskState(budget_exhausted)", value: budgetExhaustedTaskState },
+  { name: "run.stopped(budget_exhausted)", value: runStoppedWithBudget },
+  { name: "run.stopped(limit=null)", value: runStoppedWithUnlimitedBudget },
   ...events.map((event) => ({ name: event.kind, value: event })),
 ];
 

@@ -24,7 +24,20 @@ export default tseslint.config(
     rules: {
       "unicode-bom": ["error", "never"],
       "@typescript-eslint/no-floating-promises": "error",
+      "@typescript-eslint/no-unnecessary-condition": "error",
       "@typescript-eslint/no-unused-vars": ["error", { argsIgnorePattern: "^_" }],
+    },
+  },
+  {
+    files: ["src/cli.ts"],
+    rules: {
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector: "ThrowStatement",
+          message: "CLI 装配点用 Result 表达领域失败，不抛异常。",
+        },
+      ],
     },
   },
 );

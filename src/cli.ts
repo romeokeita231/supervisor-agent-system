@@ -72,12 +72,15 @@ function splitCommandLine(input: string): string[] {
   const pattern = /"([^"]*)"|'([^']*)'|(\S+)/g;
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(input)) !== null) {
-    tokens.push(match[1] ?? match[2] ?? match[3] ?? "");
+    tokens.push(match.at(1) ?? match.at(2) ?? match.at(3) ?? "");
   }
   return tokens.filter((token) => token.length > 0);
 }
 
-function resolveOptions(argv: string[], processCwd: string): CliOptions {
+function resolveOptions(
+  argv: string[],
+  processCwd: string,
+): Result<CliOptions, RunOptionsError> {
   let repoRoot: string | undefined;
   let baseRef: string | undefined;
   let commandLine: string | undefined;
@@ -85,9 +88,9 @@ function resolveOptions(argv: string[], processCwd: string): CliOptions {
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "--repo" || arg === "--command" || arg === "--base-ref") {
-      const value = argv[index + 1];
+      const value = argv.at(index + 1);
       if (value === undefined) {
-        throw new Error(`缺少参数值: ${arg}`);
+        return invalidArguments(`缺少参数值: ${arg}`);
       }
       index += 1;
       if (arg === "--repo") repoRoot = value;
@@ -100,47 +103,83 @@ function resolveOptions(argv: string[], processCwd: string): CliOptions {
     } else if (arg.startsWith("--base-ref=")) {
       baseRef = arg.slice("--base-ref=".length);
     } else if (arg.startsWith("-")) {
-      throw new Error(`未知参数: ${arg}`);
+      return invalidArguments(`未知参数: ${arg}`);
     } else if (repoRoot === undefined) {
       repoRoot = arg;
     } else {
-      throw new Error(`多余的参数: ${arg}`);
+      return invalidArguments(`多余的参数: ${arg}`);
     }
   }
 
   const resolvedRoot = resolve(processCwd, repoRoot ?? processCwd);
   const tokens = commandLine === undefined ? ["npx", "tsc", "--noEmit"] : splitCommandLine(commandLine);
   if (tokens.length === 0) {
-    throw new Error("--command 不能为空");
+    return invalidArguments("--command 不能为空");
   }
 
   return {
-    repoRoot: resolvedRoot,
-    baseRef: baseRef ?? "HEAD",
-    command: {
-      command: tokens[0],
-      args: tokens.slice(1),
-      cwd: resolvedRoot,
-      timeoutMs: DEFAULT_TIMEOUT_MS,
+    ok: true,
+    value: {
+      repoRoot: resolvedRoot,
+      baseRef: baseRef ?? "HEAD",
+      command: {
+        command: tokens[0],
+        args: tokens.slice(1),
+        cwd: resolvedRoot,
+        timeoutMs: DEFAULT_TIMEOUT_MS,
+      },
+      autonomy: "L3",
+      eventLogPath: join(resolvedRoot, ".supervisor", "events.jsonl"),
     },
-    autonomy: "L3",
-    eventLogPath: join(resolvedRoot, ".supervisor", "events.jsonl"),
   };
 }
 
 export interface RunOptions extends CliOptions {
   worker: string | undefined;
   planPath: string | undefined;
+  budgetTokens: number | null;
 }
 
-function resolveRunOptions(argv: string[], processCwd: string): RunOptions {
+export type RunOptionsError = { code: "invalid_arguments"; message: string };
+
+function invalidArguments(message: string): Result<never, RunOptionsError> {
+  return { ok: false, error: { code: "invalid_arguments", message } };
+}
+
+function parseBudgetTokens(value: string | undefined): Result<number, RunOptionsError> {
+  if (value === undefined) {
+    return invalidArguments("预算参数错误: --budget-tokens 缺少参数值");
+  }
+  const parsed = /^\d+$/.test(value) ? Number(value) : Number.NaN;
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    return invalidArguments(
+      `预算参数错误: --budget-tokens 必须是正整数，收到 ${JSON.stringify(value)}`,
+    );
+  }
+  return { ok: true, value: parsed };
+}
+
+function resolveRunOptions(
+  argv: string[],
+  processCwd: string,
+): Result<RunOptions, RunOptionsError> {
   let repoRoot: string | undefined;
   let baseRef: string | undefined;
   let commandLine: string | undefined;
   let worker: string | undefined;
   let planPath: string | undefined;
+  let budgetTokens: number | null = null;
 
-  const assign = (name: string, value: string): void => {
+  const assign = (name: string, value: string | undefined): Result<void, RunOptionsError> => {
+    if (name === "budget-tokens") {
+      const parsed = parseBudgetTokens(value);
+      if (!parsed.ok) return parsed;
+      budgetTokens = parsed.value;
+      return { ok: true, value: undefined };
+    }
+    if (value === undefined) {
+      return invalidArguments(`缺少参数值: --${name}`);
+    }
     switch (name) {
       case "repo":
         repoRoot = value;
@@ -158,55 +197,61 @@ function resolveRunOptions(argv: string[], processCwd: string): RunOptions {
         planPath = value;
         break;
       default:
-        throw new Error(`未知参数: --${name}`);
+        return invalidArguments(`未知参数: --${name}`);
     }
+    return { ok: true, value: undefined };
   };
 
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]!;
     const inline = /^--([^=]+)=(.*)$/.exec(arg);
     if (inline !== null) {
-      assign(inline[1]!, inline[2]!);
+      const assigned = assign(inline[1]!, inline[2]!);
+      if (!assigned.ok) return assigned;
       continue;
     }
     if (arg.startsWith("--")) {
-      const value = argv[index + 1];
-      if (value === undefined) {
-        throw new Error(`缺少参数值: ${arg}`);
+      const value = argv.at(index + 1);
+      if (value !== undefined) {
+        index += 1;
       }
-      index += 1;
-      assign(arg.slice(2), value);
+      const assigned = assign(arg.slice(2), value);
+      if (!assigned.ok) return assigned;
       continue;
     }
     if (arg.startsWith("-")) {
-      throw new Error(`未知参数: ${arg}`);
+      return invalidArguments(`未知参数: ${arg}`);
     }
     if (repoRoot === undefined) {
       repoRoot = arg;
     } else {
-      throw new Error(`多余的参数: ${arg}`);
+      return invalidArguments(`多余的参数: ${arg}`);
     }
   }
 
   const resolvedRoot = resolve(processCwd, repoRoot ?? processCwd);
   const tokens = commandLine === undefined ? ["npx", "tsc", "--noEmit"] : splitCommandLine(commandLine);
   if (tokens.length === 0) {
-    throw new Error("--command 不能为空");
+    return invalidArguments("--command 不能为空");
   }
 
   return {
-    repoRoot: resolvedRoot,
-    baseRef: baseRef ?? "HEAD",
-    command: {
-      command: tokens[0]!,
-      args: tokens.slice(1),
-      cwd: resolvedRoot,
-      timeoutMs: DEFAULT_TIMEOUT_MS,
+    ok: true,
+    value: {
+      repoRoot: resolvedRoot,
+      baseRef: baseRef ?? "HEAD",
+      command: {
+        command: tokens[0]!,
+        args: tokens.slice(1),
+        cwd: resolvedRoot,
+        timeoutMs: DEFAULT_TIMEOUT_MS,
+      },
+      autonomy: "L3",
+      eventLogPath: join(resolvedRoot, ".supervisor", "events.jsonl"),
+      worker,
+      planPath,
+      budgetTokens,
     },
-    autonomy: "L3",
-    eventLogPath: join(resolvedRoot, ".supervisor", "events.jsonl"),
-    worker,
-    planPath,
   };
 }
 
@@ -233,13 +278,12 @@ export interface RunOverrides {
 }
 
 export async function runCommand(argv: string[], overrides: RunOverrides = {}): Promise<number> {
-  let options: RunOptions;
-  try {
-    options = resolveRunOptions(argv, process.cwd());
-  } catch (error) {
-    process.stderr.write(`参数错误: ${error instanceof Error ? error.message : String(error)}\n`);
+  const resolved = resolveRunOptions(argv, process.cwd());
+  if (!resolved.ok) {
+    process.stderr.write(`参数错误: ${resolved.error.message}\n`);
     return 2;
   }
+  const options = resolved.value;
 
   const runner = createNodeCommandRunner();
   const verifiers = overrides.verifiers ?? createVerifierChain(runner);
@@ -319,6 +363,7 @@ export async function runCommand(argv: string[], overrides: RunOverrides = {}): 
         command: options.command,
         maxAttemptsPerTask: 3,
         maxConsecutiveSameError: 2,
+        budgetTokens: options.budgetTokens,
       },
     },
     { runId, repoRoot: options.repoRoot, baseRef: options.baseRef },
@@ -331,13 +376,20 @@ export async function runCommand(argv: string[], overrides: RunOverrides = {}): 
     return 2;
   }
 
-  const { status, stopReason, counts, artifact } = outcome.value;
+  const { status, stopReason, counts, artifact, budget } = outcome.value;
   process.stdout.write(`run ${runId}: ${status} (${stopReason})\n`);
   process.stdout.write(
     `任务统计: succeeded=${counts.succeeded} failed=${counts.failed} needsHuman=${counts.needsHuman} pending=${counts.pending}\n`,
   );
   if (artifact !== null) {
     process.stdout.write(`产物分支: ${artifact.ref}\n`);
+  }
+  const limitText = budget.limit === null ? "无上限" : `上限 ${budget.limit} token`;
+  process.stdout.write(
+    `预算: 已用 ${budget.usedTokens} token，${limitText}，${budget.estimated ? "含估算用量" : "不含估算用量"}\n`,
+  );
+  if (budget.estimated) {
+    process.stderr.write("估算告警: 部分用量缺少上游 token 数据，已按字符数 ÷ 4 估算\n");
   }
 
   if (status === "succeeded") return 0;
@@ -350,13 +402,12 @@ export async function main(argv: string[]): Promise<number> {
     return runCommand(argv.slice(1));
   }
 
-  let options: CliOptions;
-  try {
-    options = resolveOptions(argv, process.cwd());
-  } catch (error) {
-    process.stderr.write(`参数错误: ${error instanceof Error ? error.message : String(error)}\n`);
+  const resolved = resolveOptions(argv, process.cwd());
+  if (!resolved.ok) {
+    process.stderr.write(`参数错误: ${resolved.error.message}\n`);
     return 2;
   }
+  const options = resolved.value;
 
   const intake = await runIntake(
     { runner: createNodeCommandRunner() },
@@ -388,7 +439,7 @@ export async function main(argv: string[]): Promise<number> {
 }
 
 function isDirectRun(): boolean {
-  const entry = process.argv[1];
+  const entry = process.argv.at(1);
   if (entry === undefined) return false;
   const entryPath = resolve(entry);
   const modulePath = fileURLToPath(import.meta.url);

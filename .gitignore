@@ -4,3 +4,4 @@ dist/
 .worktrees/
 .screenshots/
 prototype/
+coverage/

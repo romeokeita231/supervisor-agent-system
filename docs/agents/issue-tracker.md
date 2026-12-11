@@ -11,6 +11,10 @@ Issues and specs for this repo live as GitHub issues. Use the `gh` CLI for all o
 - **Apply / remove labels**: `gh issue edit <number> --add-label "..."` / `--remove-label "..."`
 - **Close**: `gh issue close <number> --comment "..."`
 
+### Acceptance criteria
+
+- Write acceptance as behaviour: "all existing tests pass, updating fixtures where the contract changes". Never "existing tests unmodified": that phrasing pressures the implementation into making required fields optional to keep old fixtures green.
+
 Infer the repo from `git remote -v`; `gh` does this automatically when run inside a clone.
 
 **Note:** this clone's `origin` goes through a `gh-proxy.com` mirror, which `gh` may fail to parse. If repo inference fails, pass it explicitly: `-R romeokeita231/supervisor-agent-system` on every `gh` command, or set `GH_REPO=romeokeita231/supervisor-agent-system`.
