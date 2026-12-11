@@ -131,6 +131,18 @@ function resolveOptions(argv: string[], processCwd: string): CliOptions {
 export interface RunOptions extends CliOptions {
   worker: string | undefined;
   planPath: string | undefined;
+  budgetTokens: number | null;
+}
+
+function parseBudgetTokens(value: string | undefined): number {
+  if (value === undefined) {
+    throw new Error("预算参数错误: --budget-tokens 缺少参数值");
+  }
+  const parsed = /^\d+$/.test(value) ? Number(value) : Number.NaN;
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new Error(`预算参数错误: --budget-tokens 必须是正整数，收到 ${JSON.stringify(value)}`);
+  }
+  return parsed;
 }
 
 function resolveRunOptions(argv: string[], processCwd: string): RunOptions {
@@ -139,8 +151,16 @@ function resolveRunOptions(argv: string[], processCwd: string): RunOptions {
   let commandLine: string | undefined;
   let worker: string | undefined;
   let planPath: string | undefined;
+  let budgetTokens: number | null = null;
 
-  const assign = (name: string, value: string): void => {
+  const assign = (name: string, value: string | undefined): void => {
+    if (name === "budget-tokens") {
+      budgetTokens = parseBudgetTokens(value);
+      return;
+    }
+    if (value === undefined) {
+      throw new Error(`缺少参数值: --${name}`);
+    }
     switch (name) {
       case "repo":
         repoRoot = value;
@@ -171,10 +191,9 @@ function resolveRunOptions(argv: string[], processCwd: string): RunOptions {
     }
     if (arg.startsWith("--")) {
       const value = argv[index + 1];
-      if (value === undefined) {
-        throw new Error(`缺少参数值: ${arg}`);
+      if (value !== undefined) {
+        index += 1;
       }
-      index += 1;
       assign(arg.slice(2), value);
       continue;
     }
@@ -207,6 +226,7 @@ function resolveRunOptions(argv: string[], processCwd: string): RunOptions {
     eventLogPath: join(resolvedRoot, ".supervisor", "events.jsonl"),
     worker,
     planPath,
+    budgetTokens,
   };
 }
 
@@ -319,6 +339,7 @@ export async function runCommand(argv: string[], overrides: RunOverrides = {}): 
         command: options.command,
         maxAttemptsPerTask: 3,
         maxConsecutiveSameError: 2,
+        budgetTokens: options.budgetTokens,
       },
     },
     { runId, repoRoot: options.repoRoot, baseRef: options.baseRef },
@@ -331,13 +352,20 @@ export async function runCommand(argv: string[], overrides: RunOverrides = {}): 
     return 2;
   }
 
-  const { status, stopReason, counts, artifact } = outcome.value;
+  const { status, stopReason, counts, artifact, budget } = outcome.value;
   process.stdout.write(`run ${runId}: ${status} (${stopReason})\n`);
   process.stdout.write(
     `任务统计: succeeded=${counts.succeeded} failed=${counts.failed} needsHuman=${counts.needsHuman} pending=${counts.pending}\n`,
   );
   if (artifact !== null) {
     process.stdout.write(`产物分支: ${artifact.ref}\n`);
+  }
+  const limitText = budget.limit === null ? "无上限" : `上限 ${budget.limit} token`;
+  process.stdout.write(
+    `预算: 已用 ${budget.usedTokens} token，${limitText}，${budget.estimated ? "含估算用量" : "不含估算用量"}\n`,
+  );
+  if (budget.estimated) {
+    process.stderr.write("估算告警: 部分用量缺少上游 token 数据，已按字符数 ÷ 4 估算\n");
   }
 
   if (status === "succeeded") return 0;
