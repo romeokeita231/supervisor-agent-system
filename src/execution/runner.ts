@@ -33,10 +33,10 @@ export function createNodeCommandRunner(): CommandRunner {
                 finish({ ok: false, error: { code: "timeout", message: `命令超时: ${spec.command}` } });
               }, spec.timeoutMs);
 
-        child.stdout?.on("data", (chunk: Buffer) => {
+        child.stdout.on("data", (chunk: Buffer) => {
           stdout += chunk.toString("utf8");
         });
-        child.stderr?.on("data", (chunk: Buffer) => {
+        child.stderr.on("data", (chunk: Buffer) => {
           stderr += chunk.toString("utf8");
         });
         child.on("error", (error: Error) => {

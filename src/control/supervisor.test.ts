@@ -77,12 +77,19 @@ function config(): SupervisorConfig {
 class FakeStore implements StateStore {
   current: RunState = emptyState();
   events: Event[] = [];
+  writes = 0;
+
+  constructor(private readonly failWritesAt: number[] = []) {}
 
   async read(): Promise<Result<RunState, never>> {
     return { ok: true, value: JSON.parse(JSON.stringify(this.current)) as RunState };
   }
 
-  async write(next: RunState): Promise<Result<void, never>> {
+  async write(next: RunState): Promise<Result<void, StateStoreError>> {
+    this.writes += 1;
+    if (this.failWritesAt.includes(this.writes)) {
+      return { ok: false, error: { code: "write_failed", message: "状态写入失败" } };
+    }
     this.current = JSON.parse(JSON.stringify(next)) as RunState;
     return { ok: true, value: undefined };
   }
@@ -108,6 +115,14 @@ class FakeRunner implements CommandRunner {
   }
 }
 
+interface FakeWorkspaceOptions {
+  openFails?: boolean;
+  applyFails?: boolean;
+  acceptFails?: boolean;
+  produceFails?: boolean;
+  resetFailsAtCall?: number;
+}
+
 class FakeWorkspace implements WorkspacePort {
   readonly handle: WorkspaceHandle = { worktreeRoot, branch: `supervisor/${RUN_ID}` };
   resetCalls = 0;
@@ -116,27 +131,44 @@ class FakeWorkspace implements WorkspacePort {
   produceCalls = 0;
   closeCalls = 0;
 
-  async open(): Promise<Result<WorkspaceHandle, never>> {
+  constructor(private readonly options: FakeWorkspaceOptions = {}) {}
+
+  async open(): Promise<Result<WorkspaceHandle, WorkspaceError>> {
+    if (this.options.openFails) {
+      return { ok: false, error: { code: "open_failed", message: "分支创建失败" } };
+    }
     return { ok: true, value: this.handle };
   }
 
-  async resetToAccepted(): Promise<Result<void, never>> {
+  async resetToAccepted(): Promise<Result<void, WorkspaceError>> {
     this.resetCalls += 1;
+    if (this.resetCalls === this.options.resetFailsAtCall) {
+      return { ok: false, error: { code: "reset_failed", message: "归位失败" } };
+    }
     return { ok: true, value: undefined };
   }
 
-  async applyPatch(_handle: WorkspaceHandle, _patch: Patch): Promise<Result<void, never>> {
+  async applyPatch(_handle: WorkspaceHandle, _patch: Patch): Promise<Result<void, WorkspaceError>> {
     this.applyCalls += 1;
+    if (this.options.applyFails) {
+      return { ok: false, error: { code: "apply_failed", message: "应用补丁失败" } };
+    }
     return { ok: true, value: undefined };
   }
 
   async acceptPatch(_handle: WorkspaceHandle, patch: Patch) {
     this.acceptCalls += 1;
+    if (this.options.acceptFails) {
+      return { ok: false as const, error: { code: "accept_failed" as const, message: "验收失败" } };
+    }
     return { ok: true as const, value: { patchId: patch.patchId, commit: "commit-1" } };
   }
 
   async produce() {
     this.produceCalls += 1;
+    if (this.options.produceFails) {
+      return { ok: false as const, error: { code: "produce_failed" as const, message: "产物生成失败" } };
+    }
     return { ok: true as const, value: { kind: "branch" as const, ref: this.handle.branch } };
   }
 
@@ -310,7 +342,7 @@ function taskStartedEvents(store: FakeStore): TaskStartedEvent[] {
   return store.events.filter((event): event is TaskStartedEvent => event.kind === "task.started");
 }
 
-function taskFinishedEvents(store: FakeStore): TaskFinishedEvent[] {
+function taskFinishedEvents(store: { events: Event[] }): TaskFinishedEvent[] {
   return store.events.filter(
     (event): event is TaskFinishedEvent => event.kind === "task.finished",
   );
@@ -1193,14 +1225,22 @@ class FailingResetWorkspace implements WorkspacePort {
 
 class FailingEventStore implements StateStore {
   events: Event[] = [];
+  writes = 0;
 
-  constructor(private readonly failOn: (event: Event) => boolean = () => true) {}
+  constructor(
+    private readonly failOn: (event: Event) => boolean = () => true,
+    private readonly failWritesAt: number[] = [],
+  ) {}
 
   async read(): Promise<Result<RunState, StateStoreError>> {
     return { ok: true, value: emptyState() };
   }
 
   async write(): Promise<Result<void, StateStoreError>> {
+    this.writes += 1;
+    if (this.failWritesAt.includes(this.writes)) {
+      return { ok: false, error: { code: "write_failed", message: "状态写入失败" } };
+    }
     return { ok: true, value: undefined };
   }
 
@@ -1315,6 +1355,168 @@ describe("supervisor: 基础设施错误", () => {
     expectInfrastructureStop(store, result);
     expect(budgetEvents(store).map((event) => event.source)).toEqual(["worker"]);
     expect(verdictEvents(store)).toHaveLength(0);
+  });
+
+  it("基线扫描失败时返回 baseline_intake_failed，不打开 workspace", async () => {
+    const workspace = new FakeWorkspace();
+    const runner = new FakeRunner(() => ({
+      ok: false,
+      error: { code: "spawn_failed", message: "tsc 起不来" },
+    }));
+
+    const result = await runSupervisor(deps({ workspace, runner }), input());
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error).toEqual({ code: "baseline_intake_failed", message: "tsc 起不来" });
+    expect(workspace.resetCalls).toBe(0);
+    expect(workspace.closeCalls).toBe(0);
+  });
+
+  it("workspace.open 失败时返回 workspace_open_failed", async () => {
+    const workspace = new FakeWorkspace({ openFails: true });
+
+    const result = await runSupervisor(deps({ workspace }), input());
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error).toEqual({ code: "workspace_open_failed", message: "分支创建失败" });
+  });
+
+  it("初始状态写入失败时返回 state_store_failed 并关闭 workspace", async () => {
+    const store = new FakeStore([1]);
+    const workspace = new FakeWorkspace();
+
+    const result = await runSupervisor(deps({ stateStore: store, workspace }), input());
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error).toEqual({ code: "state_store_failed", message: "状态写入失败" });
+    expect(workspace.closeCalls).toBe(1);
+  });
+
+  it("run.started 写入失败时返回 state_store_failed 并关闭 workspace", async () => {
+    const store = new FailingEventStore((event) => event.kind === "run.started");
+    const workspace = new FakeWorkspace();
+
+    const result = await runSupervisor(deps({ stateStore: store, workspace }), input());
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error).toEqual({ code: "state_store_failed", message: "无法写入 run.started 事件" });
+    expect(workspace.closeCalls).toBe(1);
+  });
+
+  it("applyPatch 失败 → needs_human/infrastructure_error，不跑判定链", async () => {
+    const store = new FakeStore();
+    const workspace = new FakeWorkspace({ applyFails: true });
+    const { verifiers, mecVerifier } = chain();
+
+    const result = await runSupervisor(deps({ stateStore: store, workspace, verifiers }), input());
+
+    expectInfrastructureStop(store, result);
+    expect(mecVerifier.calls).toBe(0);
+  });
+
+  it("判定事件写入失败 → needs_human/infrastructure_error，不写任何判定事件", async () => {
+    const store = new FailingEventStore((event) => event.kind === "verdict.recorded");
+
+    const result = await runSupervisor(deps({ stateStore: store }), input());
+
+    expectInfrastructureStop(store, result);
+    expect(verdictEvents(store)).toHaveLength(0);
+  });
+
+  it("验收补丁失败 → needs_human/infrastructure_error，补丁不入已验收", async () => {
+    const store = new FakeStore();
+    const workspace = new FakeWorkspace({ acceptFails: true });
+
+    const result = await runSupervisor(deps({ stateStore: store, workspace }), input());
+
+    expectInfrastructureStop(store, result);
+    expect(taskFinishedEvents(store)[0]!.acceptedPatchIds).toEqual([]);
+  });
+
+  it("任务状态落盘失败 → needs_human/infrastructure_error", async () => {
+    const store = new FakeStore([2]);
+
+    const result = await runSupervisor(deps({ stateStore: store }), input());
+
+    expectInfrastructureStop(store, result);
+  });
+
+  it("已因基础设施错误停机时落盘失败不覆盖停机原因", async () => {
+    const store = new FailingEventStore((event) => event.kind === "task.started", [2]);
+
+    const result = await runSupervisor(deps({ stateStore: store }), input());
+
+    expectInfrastructureStop(store, result);
+    expect(taskFinishedEvents(store)[0]!.taskStopReason).toBe("infrastructure_error");
+  });
+
+  it("终检归位失败 → needs_human/infrastructure_error，finalCheck 未执行", async () => {
+    const store = new FakeStore();
+    const workspace = new FakeWorkspace({ resetFailsAtCall: 2 });
+
+    const result = await runSupervisor(deps({ stateStore: store, workspace }), input());
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("needs_human");
+    expect(result.value.stopReason).toBe("infrastructure_error");
+    expect(workspace.resetCalls).toBe(2);
+
+    expect(taskFinishedEvents(store)[0]!.status).toBe("succeeded");
+    expect(runStoppedEvent(store)?.finalCheck).toEqual({ ran: false, ok: true, errorCount: 0 });
+  });
+
+  it("产物生成失败时 artifact 为 null，其余照常收尾", async () => {
+    const store = new FakeStore();
+    const workspace = new FakeWorkspace({ produceFails: true });
+
+    const result = await runSupervisor(deps({ stateStore: store, workspace }), input());
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("succeeded");
+    expect(result.value.artifact).toBeNull();
+    expect(runStoppedEvent(store)?.artifact).toBeNull();
+  });
+});
+
+describe("supervisor: 签名与改动文件兜底", () => {
+  it("目标诊断理由不含文件:错误码时签名只按理由码计，退回后可通过", async () => {
+    const worker = new FakeWorker(() => patchResponse());
+    const { verifiers } = chain((req, index) =>
+      index === 0
+        ? outcome(req, "mec", "fail", {
+            reasons: [{ code: "target_diagnostic_remaining", detail: "仍有目标诊断未消除" }],
+          })
+        : outcome(req, "mec", "pass"),
+    );
+
+    const result = await runSupervisor(deps({ worker, verifiers }), input());
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("succeeded");
+    expect(worker.requests).toHaveLength(2);
+  });
+
+  it("diff 无法解析变更文件时沿用执行方自报清单", async () => {
+    const store = new FakeStore();
+    const worker = new FakeWorker(() => ({
+      kind: "patch",
+      diff: "不是补丁",
+      changedFiles: [TASK_ID],
+    }));
+
+    const result = await runSupervisor(deps({ stateStore: store, worker }), input());
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("succeeded");
+    expect(verdictEvents(store)[0]!.changedFiles).toEqual([TASK_ID]);
   });
 });
 

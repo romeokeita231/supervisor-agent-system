@@ -72,12 +72,15 @@ function splitCommandLine(input: string): string[] {
   const pattern = /"([^"]*)"|'([^']*)'|(\S+)/g;
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(input)) !== null) {
-    tokens.push(match[1] ?? match[2] ?? match[3] ?? "");
+    tokens.push(match.at(1) ?? match.at(2) ?? match.at(3) ?? "");
   }
   return tokens.filter((token) => token.length > 0);
 }
 
-function resolveOptions(argv: string[], processCwd: string): CliOptions {
+function resolveOptions(
+  argv: string[],
+  processCwd: string,
+): Result<CliOptions, RunOptionsError> {
   let repoRoot: string | undefined;
   let baseRef: string | undefined;
   let commandLine: string | undefined;
@@ -85,9 +88,9 @@ function resolveOptions(argv: string[], processCwd: string): CliOptions {
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "--repo" || arg === "--command" || arg === "--base-ref") {
-      const value = argv[index + 1];
+      const value = argv.at(index + 1);
       if (value === undefined) {
-        throw new Error(`缺少参数值: ${arg}`);
+        return invalidArguments(`缺少参数值: ${arg}`);
       }
       index += 1;
       if (arg === "--repo") repoRoot = value;
@@ -100,31 +103,34 @@ function resolveOptions(argv: string[], processCwd: string): CliOptions {
     } else if (arg.startsWith("--base-ref=")) {
       baseRef = arg.slice("--base-ref=".length);
     } else if (arg.startsWith("-")) {
-      throw new Error(`未知参数: ${arg}`);
+      return invalidArguments(`未知参数: ${arg}`);
     } else if (repoRoot === undefined) {
       repoRoot = arg;
     } else {
-      throw new Error(`多余的参数: ${arg}`);
+      return invalidArguments(`多余的参数: ${arg}`);
     }
   }
 
   const resolvedRoot = resolve(processCwd, repoRoot ?? processCwd);
   const tokens = commandLine === undefined ? ["npx", "tsc", "--noEmit"] : splitCommandLine(commandLine);
   if (tokens.length === 0) {
-    throw new Error("--command 不能为空");
+    return invalidArguments("--command 不能为空");
   }
 
   return {
-    repoRoot: resolvedRoot,
-    baseRef: baseRef ?? "HEAD",
-    command: {
-      command: tokens[0],
-      args: tokens.slice(1),
-      cwd: resolvedRoot,
-      timeoutMs: DEFAULT_TIMEOUT_MS,
+    ok: true,
+    value: {
+      repoRoot: resolvedRoot,
+      baseRef: baseRef ?? "HEAD",
+      command: {
+        command: tokens[0],
+        args: tokens.slice(1),
+        cwd: resolvedRoot,
+        timeoutMs: DEFAULT_TIMEOUT_MS,
+      },
+      autonomy: "L3",
+      eventLogPath: join(resolvedRoot, ".supervisor", "events.jsonl"),
     },
-    autonomy: "L3",
-    eventLogPath: join(resolvedRoot, ".supervisor", "events.jsonl"),
   };
 }
 
@@ -205,7 +211,7 @@ function resolveRunOptions(
       continue;
     }
     if (arg.startsWith("--")) {
-      const value = argv[index + 1];
+      const value = argv.at(index + 1);
       if (value !== undefined) {
         index += 1;
       }
@@ -396,13 +402,12 @@ export async function main(argv: string[]): Promise<number> {
     return runCommand(argv.slice(1));
   }
 
-  let options: CliOptions;
-  try {
-    options = resolveOptions(argv, process.cwd());
-  } catch (error) {
-    process.stderr.write(`参数错误: ${error instanceof Error ? error.message : String(error)}\n`);
+  const resolved = resolveOptions(argv, process.cwd());
+  if (!resolved.ok) {
+    process.stderr.write(`参数错误: ${resolved.error.message}\n`);
     return 2;
   }
+  const options = resolved.value;
 
   const intake = await runIntake(
     { runner: createNodeCommandRunner() },
@@ -434,7 +439,7 @@ export async function main(argv: string[]): Promise<number> {
 }
 
 function isDirectRun(): boolean {
-  const entry = process.argv[1];
+  const entry = process.argv.at(1);
   if (entry === undefined) return false;
   const entryPath = resolve(entry);
   const modulePath = fileURLToPath(import.meta.url);

@@ -8,13 +8,15 @@
     "lint": "eslint .",
     "test": "vitest run",
     "test:ci": "vitest run --reporter=dot",
+    "test:coverage": "vitest run --coverage",
     "deadcode": "knip",
-    "check": "npm run typecheck && npm run lint && npm run deadcode && npm test",
+    "check": "npm run typecheck && npm run lint && npm run deadcode && npm run test:coverage",
     "cli": "tsx src/cli.ts"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@types/node": "^26.6.11",
+    "@vitest/coverage-v8": "^2.1.8",
     "eslint": "^10.16.0",
     "knip": "^6.55.0",
     "tsx": "^4.23.15",

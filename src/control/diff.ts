@@ -110,11 +110,13 @@ export function parseScopeDiff(diff: string): ParsedScopeDiff | null {
       if (current === null) {
         continue;
       }
+      const oldCount = hunk.at(2);
+      const newCount = hunk.at(4);
       const parsedHunk: ParsedHunk = {
         oldStart: Number(hunk[1]),
-        oldCount: hunk[2] === undefined ? 1 : Number(hunk[2]),
+        oldCount: oldCount === undefined ? 1 : Number(oldCount),
         newStart: Number(hunk[3]),
-        newCount: hunk[4] === undefined ? 1 : Number(hunk[4]),
+        newCount: newCount === undefined ? 1 : Number(newCount),
       };
       current.hunks.push(parsedHunk);
       oldRemaining = parsedHunk.oldCount;

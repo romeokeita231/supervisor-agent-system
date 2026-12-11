@@ -108,7 +108,7 @@ export function resolveUsage(
   const estimated =
     usage?.estimated === true ||
     usage?.inputTokens === undefined ||
-    usage?.outputTokens === undefined;
+    usage.outputTokens === undefined;
   return {
     inputTokens,
     outputTokens,

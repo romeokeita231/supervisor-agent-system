@@ -282,7 +282,7 @@ function tscOutput(cwd: string): string {
     encoding: "utf8",
     windowsHide: true,
   });
-  return `${result.stdout ?? ""}${result.stderr ?? ""}`;
+  return `${result.stdout || ""}${result.stderr || ""}`;
 }
 
 async function createMultiRepo(): Promise<string> {

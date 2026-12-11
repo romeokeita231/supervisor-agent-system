@@ -434,10 +434,8 @@ export async function runSupervisor(
   }
 
   let infrastructureError: string | null = null;
-  let budgetExhausted = false;
 
   const stopForBudget = (task: TaskState): void => {
-    budgetExhausted = true;
     task.status = "needs_human";
     task.taskStopReason = "budget_exhausted";
   };
@@ -628,10 +626,14 @@ export async function runSupervisor(
 
     state.currentTaskId = null;
 
-    if (infrastructureError !== null || budgetExhausted) {
+    if (infrastructureError !== null || task.taskStopReason === "budget_exhausted") {
       break;
     }
   }
+
+  const budgetExhausted = state.taskOrder.some(
+    (taskId) => state.tasks[taskId]!.taskStopReason === "budget_exhausted",
+  );
 
   let finalCheck = { ran: false, ok: true, errorCount: 0 };
   if (infrastructureError === null) {

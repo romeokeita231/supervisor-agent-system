@@ -10,4 +10,5 @@ Rules the review agent enforces that no linter can decide for you. Deterministic
 ## Boundaries
 
 - Port implementations and CLI assembly return `Result` for domain failures. Exceptions are reserved for programmer bugs.
+- A field the spec declares required stays required. Make it required and update the fixtures; an optional field added to keep an existing test untouched is a finding.
 - Tests sit beside the file under test; every port has at least one fake used as a second adapter.

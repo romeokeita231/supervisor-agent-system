@@ -78,7 +78,8 @@ function isUnifiedDiff(candidate: string): boolean {
 
 function extractDiff(text: string): string | null {
   const fenced = FENCED_BLOCK.exec(text);
-  const candidate = (fenced === null ? text : (fenced[1] ?? text)).trim();
+  const fencedGroup = fenced?.[1];
+  const candidate = (fencedGroup ?? text).trim();
   if (!isUnifiedDiff(candidate)) return null;
   return `${candidate}\n`;
 }
