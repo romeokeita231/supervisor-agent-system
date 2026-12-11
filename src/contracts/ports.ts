@@ -1,4 +1,5 @@
 import type { CommandSpec } from "./diagnostic";
+import type { EventUsage } from "./event";
 import type { FilePath, RunId, TaskId } from "./ids";
 import type { AcceptedPatch, ArtifactRef, Patch } from "./patch";
 import type { Result } from "./result";
@@ -17,8 +18,8 @@ export interface WorkerRequest {
 }
 
 export type WorkerResponse =
-  | { kind: "patch"; diff: string; changedFiles: FilePath[] }
-  | { kind: "blocked"; reason: string };
+  | { kind: "patch"; diff: string; changedFiles: FilePath[]; usage?: EventUsage }
+  | { kind: "blocked"; reason: string; usage?: EventUsage };
 
 export type WorkerError = {
   code: "unavailable" | "invalid_output";

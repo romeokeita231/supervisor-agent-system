@@ -17,6 +17,7 @@ export interface EventUsage {
   inputTokens?: number;
   outputTokens?: number;
   costUsd?: number;
+  estimated?: boolean;
 }
 
 export interface RunStartedEvent extends EventBase {
@@ -70,6 +71,19 @@ export interface RunStoppedEvent extends EventBase {
   };
   acceptedPatchIds: PatchId[];
   artifact: ArtifactRef | null;
+  budget?: { limit: number | null; used: number; estimated: boolean };
+}
+
+export interface BudgetEvent extends EventBase {
+  kind: "budget.recorded";
+  taskId: TaskId;
+  attemptNo: number;
+  source: "worker" | "intent";
+  inputTokens: number;
+  outputTokens: number;
+  costUsd?: number;
+  estimated: boolean;
+  usedTokens: number;
 }
 
 export type Event =
@@ -77,4 +91,5 @@ export type Event =
   | TaskStartedEvent
   | VerdictEvent
   | TaskFinishedEvent
-  | RunStoppedEvent;
+  | RunStoppedEvent
+  | BudgetEvent;
