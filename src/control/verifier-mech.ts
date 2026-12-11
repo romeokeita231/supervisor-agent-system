@@ -4,7 +4,7 @@ import type { Patch } from "../contracts/patch";
 import type { CommandRunner } from "../contracts/ports";
 import type { Result } from "../contracts/result";
 import type { TaskPlan } from "../contracts/task";
-import type { Verdict, VerdictLayer, VerdictReason } from "../contracts/verdict";
+import type { Verdict, VerdictLayer, VerdictReason, VerifierOutcome } from "../contracts/verdict";
 import { parseIntakeOutput } from "../jobs/intake";
 
 export interface VerifyRequest {
@@ -18,13 +18,13 @@ export interface VerifyRequest {
 }
 
 export type VerifierError = {
-  code: "check_unavailable" | "parse_failed";
+  code: "check_unavailable" | "parse_failed" | "invalid_output" | "patch_too_large";
   message: string;
 };
 
 export interface Verifier {
   readonly layer: VerdictLayer;
-  verify(req: VerifyRequest): Promise<Result<Verdict, VerifierError>>;
+  verify(req: VerifyRequest): Promise<Result<VerifierOutcome, VerifierError>>;
 }
 
 // eslint-disable-next-line no-control-regex -- 需要匹配 tsc 输出中的 ANSI 控制码
@@ -83,17 +83,6 @@ export function createVerifierMech(deps: { runner: CommandRunner }): Verifier {
         });
       }
 
-      const targetFiles = new Set(req.plan.files);
-      const outside = [...new Set(req.patch.changedFiles)].filter(
-        (file) => !targetFiles.has(file),
-      );
-      if (outside.length > 0) {
-        reasons.push({
-          code: "change_outside_target_files",
-          detail: `目标文件外有改动: ${outside.join(", ")}`,
-        });
-      }
-
       const evidenceRefs: EvidenceRef[] = [{ kind: "diff", path: req.patch.patchId }];
       const verdict: Verdict = {
         layer: "mec",
@@ -106,7 +95,7 @@ export function createVerifierMech(deps: { runner: CommandRunner }): Verifier {
         at: new Date().toISOString(),
       };
 
-      return { ok: true, value: verdict };
+      return { ok: true, value: { verdict, violations: [] } };
     },
   };
 }

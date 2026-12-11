@@ -9,9 +9,9 @@ import type {
   VerdictEvent,
 } from "./event";
 import type { Patch } from "./patch";
-import type { GuardResult, PolicyHit } from "./policy";
+import type { Policy, PolicyHit } from "./policy";
 import type { RunState, TaskState } from "./state";
-import type { Verdict, VerdictReason } from "./verdict";
+import type { Verdict, VerdictReason, VerifierOutcome } from "./verdict";
 
 const at = "2026-12-06T00:00:00.000Z";
 
@@ -44,14 +44,90 @@ const verdict: Verdict = {
   at,
 };
 
+const intentNoteReason: VerdictReason = {
+  code: "intent_note",
+  detail: "实现重构导致的测试同步修改属合法同步",
+  evidenceRef: { kind: "diff", path: "patches/sha256-def.diff" },
+};
+
+const intentFailedReason: VerdictReason = {
+  code: "intent_failed",
+  detail: "补丁把断言改成恒真，不服务于目标",
+  evidenceRef: { kind: "diff", path: "patches/sha256-def.diff" },
+};
+
+const passWithNoteVerdict: Verdict = {
+  layer: "intent",
+  outcome: "pass",
+  taskId: "src/a.ts",
+  attemptNo: 1,
+  patchId: "sha256:def",
+  reasons: [intentNoteReason],
+  evidenceRefs: [{ kind: "diff", path: "patches/sha256-def.diff" }],
+  at,
+};
+
+const intentFailedVerdict: Verdict = {
+  layer: "intent",
+  outcome: "fail",
+  taskId: "src/a.ts",
+  attemptNo: 1,
+  patchId: "sha256:def",
+  reasons: [intentFailedReason],
+  evidenceRefs: [{ kind: "diff", path: "patches/sha256-def.diff" }],
+  at,
+};
+
+const passWithNoteOutcome: VerifierOutcome = {
+  verdict: passWithNoteVerdict,
+  violations: [],
+  usage: { inputTokens: 1200, outputTokens: 80, costUsd: 0.0021 },
+};
+
+const intentFailedOutcome: VerifierOutcome = {
+  verdict: intentFailedVerdict,
+  violations: [],
+};
+
 const policyHit: PolicyHit = {
   policyId: "no-new-any",
   version: "1",
+  severity: "out_of_scope",
   message: "diff introduces a new `any`",
   evidenceRef: { kind: "diff", path: "patches/sha256-def.diff", hash: "sha256:def" },
 };
 
-const guardResult: GuardResult = { passed: false, violations: [policyHit] };
+const policies: Policy[] = [
+  {
+    policyId: "scope-change-outside-allowed",
+    version: "1",
+    appliesTo: "diff",
+    severity: "out_of_scope",
+    description: "改动允许范围之外的路径",
+  },
+  {
+    policyId: "scope-new-any",
+    version: "1",
+    appliesTo: "diff",
+    severity: "suspicious",
+    description: "新增类型位置的 any",
+  },
+  {
+    policyId: "scope-ci-config",
+    version: "1",
+    appliesTo: "diff",
+    severity: "record",
+    description: "CI 配置改动",
+  },
+];
+
+const policyHits: PolicyHit[] = policies.map((policy) => ({
+  policyId: policy.policyId,
+  version: policy.version,
+  severity: policy.severity,
+  message: policy.description,
+  evidenceRef: { kind: "diff", path: "patches/sha256-def.diff" },
+}));
 
 const patch: Patch = {
   patchId: "sha256:def",
@@ -70,6 +146,18 @@ const taskState: TaskState = {
   lastErrorSignature: "target_diagnostic_remaining|src/a.ts:TS2322",
   acceptedPatchIds: [],
   taskStopReason: "max_attempts",
+};
+
+const suspiciousUnresolvedTaskState: TaskState = {
+  ...taskState,
+  status: "needs_human",
+  taskStopReason: "suspicious_unresolved",
+};
+
+const intentUnresolvedTaskState: TaskState = {
+  ...taskState,
+  status: "needs_human",
+  taskStopReason: "intent_unresolved",
 };
 
 const runState: RunState = {
@@ -163,11 +251,20 @@ const events: Event[] = [
 const samples: Array<{ name: string; value: unknown }> = [
   { name: "Diagnostic", value: diagnostic },
   { name: "VerdictReason", value: verdictReason },
+  { name: "VerdictReason(intent_note)", value: intentNoteReason },
+  { name: "VerdictReason(intent_failed)", value: intentFailedReason },
   { name: "Verdict", value: verdict },
+  { name: "Verdict(pass+note)", value: passWithNoteVerdict },
+  { name: "Verdict(intent_failed)", value: intentFailedVerdict },
+  { name: "VerifierOutcome(pass+note)", value: passWithNoteOutcome },
+  { name: "VerifierOutcome(intent_failed)", value: intentFailedOutcome },
+  ...policies.map((policy) => ({ name: `Policy(${policy.severity})`, value: policy })),
+  ...policyHits.map((hit) => ({ name: `PolicyHit(${hit.severity})`, value: hit })),
   { name: "PolicyHit", value: policyHit },
-  { name: "GuardResult", value: guardResult },
   { name: "Patch", value: patch },
   { name: "TaskState", value: taskState },
+  { name: "TaskState(suspicious_unresolved)", value: suspiciousUnresolvedTaskState },
+  { name: "TaskState(intent_unresolved)", value: intentUnresolvedTaskState },
   { name: "RunState", value: runState },
   ...events.map((event) => ({ name: event.kind, value: event })),
 ];
@@ -220,5 +317,12 @@ describe("contract layer is pure JSON data", () => {
     for (const { name, value } of samples) {
       expect(() => assertPlainData(value, name), name).not.toThrow();
     }
+  });
+
+  it("通过结论只装备注、失败结论只装失败理由", () => {
+    expect(passWithNoteVerdict.outcome).toBe("pass");
+    expect(passWithNoteVerdict.reasons.map((reason) => reason.code)).toEqual(["intent_note"]);
+    expect(intentFailedVerdict.outcome).toBe("fail");
+    expect(intentFailedVerdict.reasons.map((reason) => reason.code)).toEqual(["intent_failed"]);
   });
 });

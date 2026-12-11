@@ -4,16 +4,22 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { CommandSpec } from "./contracts/diagnostic";
 import type { Autonomy } from "./contracts/ids";
-import type { Policy } from "./contracts/policy";
-import type { WorkerPort } from "./contracts/ports";
+import type { CommandRunner, WorkerPort } from "./contracts/ports";
+import type { Result } from "./contracts/result";
 import type { RunState } from "./contracts/state";
-import { createGuard } from "./control/guard";
+import { SCOPE_POLICIES } from "./control/guard";
 import { createMemoryStateStore } from "./control/state";
 import { runSupervisor } from "./control/supervisor";
-import { createVerifierMech } from "./control/verifier-mech";
+import { createVerifierIntent, INTENT_ENV, missingIntentEnvKeys } from "./control/verifier-intent";
+import { createVerifierMech, type Verifier } from "./control/verifier-mech";
+import { createVerifierScope } from "./control/verifier-scope";
 import { createNodeCommandRunner } from "./execution/runner";
 import { createGitWorkspace } from "./execution/workspace";
-import { createModelWorkerFromEnv, missingModelEnvKeys } from "./execution/worker-model";
+import {
+  createModelWorkerFromEnv,
+  MODEL_ENV,
+  missingModelEnvKeys,
+} from "./execution/worker-model";
 import { createScriptedWorker, parseScriptedPlan } from "./execution/worker-scripted";
 import { groupByFile } from "./jobs/grouper";
 import { runIntake } from "./jobs/intake";
@@ -27,6 +33,39 @@ export interface CliOptions {
 }
 
 const DEFAULT_TIMEOUT_MS = 120_000;
+
+const VERIFIER_LAYERS = ["mec", "scope", "intent"] as const;
+
+export function validateVerifierChain(
+  verifiers: Verifier[],
+): Result<void, { code: "chain_invalid"; messages: string[] }> {
+  const actual = verifiers.map((verifier) => verifier.layer);
+  const messages: string[] = [];
+  for (const layer of VERIFIER_LAYERS) {
+    const count = actual.filter((item) => item === layer).length;
+    if (count === 0) messages.push(`判定链缺少 ${layer} 层`);
+    else if (count > 1) messages.push(`判定链中 ${layer} 层重复出现`);
+  }
+  if (actual.some((layer, index) => layer !== VERIFIER_LAYERS[index])) {
+    messages.push(`判定链顺序必须为 ${VERIFIER_LAYERS.join(" → ")}，实际为 ${actual.join(" → ")}`);
+  }
+  if (messages.length === 0) return { ok: true, value: undefined };
+  return { ok: false, error: { code: "chain_invalid", messages } };
+}
+
+function createVerifierChain(runner: CommandRunner): Verifier[] {
+  return [
+    createVerifierMech({ runner }),
+    createVerifierScope(SCOPE_POLICIES),
+    createVerifierIntent({
+      config: {
+        baseUrl: process.env[INTENT_ENV.baseUrl] ?? "",
+        apiKey: process.env[INTENT_ENV.apiKey] ?? "",
+        model: process.env[INTENT_ENV.model] ?? "",
+      },
+    }),
+  ];
+}
 
 function splitCommandLine(input: string): string[] {
   const tokens: string[] = [];
@@ -93,27 +132,6 @@ export interface RunOptions extends CliOptions {
   worker: string | undefined;
   planPath: string | undefined;
 }
-
-const DIFF_POLICIES: Policy[] = [
-  {
-    policyId: "no-new-ts-ignore",
-    version: "1",
-    scope: "diff",
-    description: "禁止新增 @ts-ignore / @ts-expect-error",
-  },
-  {
-    policyId: "no-new-any",
-    version: "1",
-    scope: "diff",
-    description: "禁止新增类型位置的 any",
-  },
-  {
-    policyId: "no-tsconfig-change",
-    version: "1",
-    scope: "diff",
-    description: "禁止修改 tsconfig",
-  },
-];
 
 function resolveRunOptions(argv: string[], processCwd: string): RunOptions {
   let repoRoot: string | undefined;
@@ -210,7 +228,11 @@ function placeholderState(runId: string, options: CliOptions): RunState {
   };
 }
 
-async function runCommand(argv: string[]): Promise<number> {
+export interface RunOverrides {
+  verifiers?: Verifier[];
+}
+
+export async function runCommand(argv: string[], overrides: RunOverrides = {}): Promise<number> {
   let options: RunOptions;
   try {
     options = resolveRunOptions(argv, process.cwd());
@@ -219,8 +241,15 @@ async function runCommand(argv: string[]): Promise<number> {
     return 2;
   }
 
+  const runner = createNodeCommandRunner();
+  const verifiers = overrides.verifiers ?? createVerifierChain(runner);
+  const chain = validateVerifierChain(verifiers);
+  if (!chain.ok) {
+    process.stderr.write(`判定链不合法: ${chain.error.messages.join("；")}\n`);
+    return 2;
+  }
+
   const workerName = options.worker ?? "scripted";
-  let worker: WorkerPort;
 
   if (workerName === "model") {
     const missing = missingModelEnvKeys(process.env);
@@ -228,6 +257,27 @@ async function runCommand(argv: string[]): Promise<number> {
       process.stderr.write(`缺少模型配置环境变量: ${missing.join(", ")}\n`);
       return 2;
     }
+  }
+
+  const missingIntent = missingIntentEnvKeys(process.env);
+  if (missingIntent.length > 0) {
+    process.stderr.write(`缺少意图配置环境变量: ${missingIntent.join(", ")}\n`);
+    return 2;
+  }
+
+  if (
+    workerName === "model" &&
+    (process.env[INTENT_ENV.model] ?? "").trim() === (process.env[MODEL_ENV.model] ?? "").trim()
+  ) {
+    process.stderr.write(
+      `意图模型名不能与执行方模型名相同（${INTENT_ENV.model} 与 ${MODEL_ENV.model}）\n`,
+    );
+    return 2;
+  }
+
+  let worker: WorkerPort;
+
+  if (workerName === "model") {
     worker = createModelWorkerFromEnv(process.env);
   } else if (workerName === "scripted") {
     if (options.planPath === undefined) {
@@ -257,15 +307,13 @@ async function runCommand(argv: string[]): Promise<number> {
   }
 
   const runId = randomUUID();
-  const runner = createNodeCommandRunner();
   const outcome = await runSupervisor(
     {
       stateStore: createMemoryStateStore(placeholderState(runId, options), options.eventLogPath),
       workspace: createGitWorkspace(),
       worker,
       runner,
-      guard: createGuard(DIFF_POLICIES),
-      verifier: createVerifierMech({ runner }),
+      verifiers,
       config: {
         autonomy: options.autonomy,
         command: options.command,

@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import type { BaselineDiagnostics, CommandSpec, Diagnostic } from "../contracts/diagnostic";
-import type { Patch } from "../contracts/patch";
 import type { CommandError, CommandResult, CommandRunner } from "../contracts/ports";
 import type { Result } from "../contracts/result";
 import type { TaskPlan } from "../contracts/task";
@@ -36,21 +35,16 @@ function baseline(errorCodes = ["TS2322", "TS2345"]): BaselineDiagnostics {
   return { diagnostics: [], errorCodes };
 }
 
-function patch(changedFiles = ["src/a.ts"]): Patch {
-  return { patchId: "sha256:cafe", taskId: "src/a.ts", attemptNo: 1, diff: "", changedFiles };
-}
-
 function request(params: {
   output: string;
   plan?: TaskPlan;
   baseline?: BaselineDiagnostics;
-  patch?: Patch;
   stderr?: string;
 }): VerifyRequest {
   return {
     taskId: "src/a.ts",
     attemptNo: 1,
-    patch: params.patch ?? patch(),
+    patch: { patchId: "sha256:cafe", taskId: "src/a.ts", attemptNo: 1, diff: "", changedFiles: ["src/a.ts"] },
     plan: params.plan ?? plan(),
     baseline: params.baseline ?? baseline(),
     cwd: "/worktree",
@@ -69,7 +63,8 @@ describe("verifier-mech: 通过", () => {
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    const verdict = result.value;
+    const verdict = result.value.verdict;
+    expect(result.value.violations).toEqual([]);
     expect(verdict.layer).toBe("mec");
     expect(verdict.outcome).toBe("pass");
     expect(verdict.taskId).toBe("src/a.ts");
@@ -85,7 +80,7 @@ describe("verifier-mech: 通过", () => {
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(result.value.outcome).toBe("pass");
+    expect(result.value.verdict.outcome).toBe("pass");
   });
 });
 
@@ -95,11 +90,11 @@ describe("verifier-mech: 目标错误消失", () => {
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(result.value.outcome).toBe("fail");
-    expect(result.value.reasons.map((reason) => reason.code)).toEqual([
+    expect(result.value.verdict.outcome).toBe("fail");
+    expect(result.value.verdict.reasons.map((reason) => reason.code)).toEqual([
       "target_diagnostic_remaining",
     ]);
-    expect(result.value.reasons[0]?.detail).toContain("src/a.ts:TS2322");
+    expect(result.value.verdict.reasons[0]?.detail).toContain("src/a.ts:TS2322");
   });
 });
 
@@ -109,22 +104,9 @@ describe("verifier-mech: 错误码集合不扩大", () => {
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(result.value.outcome).toBe("fail");
-    expect(result.value.reasons.map((reason) => reason.code)).toEqual([
+    expect(result.value.verdict.outcome).toBe("fail");
+    expect(result.value.verdict.reasons.map((reason) => reason.code)).toEqual([
       "error_code_set_expanded",
-    ]);
-  });
-});
-
-describe("verifier-mech: 目标文件外无改动", () => {
-  it("changedFiles 超出 plan.files 时 fail，原因 change_outside_target_files", async () => {
-    const result = await verify("", { output: "", patch: patch(["src/a.ts", "src/b.ts"]) });
-
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    expect(result.value.outcome).toBe("fail");
-    expect(result.value.reasons.map((reason) => reason.code)).toEqual([
-      "change_outside_target_files",
     ]);
   });
 });
@@ -133,16 +115,14 @@ describe("verifier-mech: 多指标", () => {
   it("多个指标同时不满足时 reasons 列出全部命中原因", async () => {
     const result = await verify("src/a.ts(7,1): error TS2322: target\nsrc/c.ts(1,1): error TS9999: new", {
       output: "src/a.ts(7,1): error TS2322: target\nsrc/c.ts(1,1): error TS9999: new",
-      patch: patch(["src/a.ts", "src/b.ts"]),
     });
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(result.value.outcome).toBe("fail");
-    expect(result.value.reasons.map((reason) => reason.code)).toEqual([
+    expect(result.value.verdict.outcome).toBe("fail");
+    expect(result.value.verdict.reasons.map((reason) => reason.code)).toEqual([
       "target_diagnostic_remaining",
       "error_code_set_expanded",
-      "change_outside_target_files",
     ]);
   });
 });

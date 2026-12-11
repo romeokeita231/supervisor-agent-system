@@ -8,6 +8,8 @@ export type TaskStopReason =
   | "same_error_twice"
   | "worker_blocked"
   | "out_of_scope_change"
+  | "suspicious_unresolved"
+  | "intent_unresolved"
   | "infrastructure_error";
 
 export interface TaskPlan {
