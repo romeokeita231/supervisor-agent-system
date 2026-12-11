@@ -37,4 +37,30 @@ describe("parseScriptedPlan", () => {
     if (result.ok) return;
     expect(result.error.code).toBe("invalid_plan");
   });
+
+  it("response 带 usage 时原样保留，缺失时不产生 usage", () => {
+    const usage = { inputTokens: 10, outputTokens: 5, costUsd: 0.1, estimated: true };
+    const result = parseScriptedPlan(
+      JSON.stringify({
+        responses: [
+          {
+            taskId: "a.ts",
+            attemptNo: 1,
+            response: { kind: "patch", diff: "diff --git a/a.ts b/a.ts\n", changedFiles: ["a.ts"], usage },
+          },
+          { taskId: "b.ts", attemptNo: 1, response: { kind: "blocked", reason: "不确定" } },
+        ],
+      }),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.responses[0]?.response).toEqual({
+      kind: "patch",
+      diff: "diff --git a/a.ts b/a.ts\n",
+      changedFiles: ["a.ts"],
+      usage,
+    });
+    expect(result.value.responses[1]?.response).toEqual({ kind: "blocked", reason: "不确定" });
+  });
 });

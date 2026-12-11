@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { WorkerError, WorkerPort, WorkerRequest } from "../contracts/ports";
 import type { Result } from "../contracts/result";
-import { createModelClient } from "./model-client";
+import { createModelClient, resolveUsage } from "./model-client";
 import type { ModelHttpClient } from "./model-client";
 
 export type { ModelHttpClient, ModelHttpRequest, ModelHttpResponse } from "./model-client";
@@ -137,6 +137,11 @@ export function createModelWorkerFromEnv(
       }
 
       const text = result.value.content.trim();
+      const usage = resolveUsage(
+        result.value.usage,
+        [SYSTEM_PROMPT, userPrompt].join("\n"),
+        text,
+      );
       const blocked = /^BLOCKED\s*:\s*([\s\S]*)$/i.exec(text);
       if (blocked !== null) {
         return {
@@ -144,6 +149,7 @@ export function createModelWorkerFromEnv(
           value: {
             kind: "blocked",
             reason: blocked[1]!.trim() || "模型声明没有把握",
+            usage,
           },
         };
       }
@@ -157,7 +163,7 @@ export function createModelWorkerFromEnv(
         return fail("invalid_output", "模型输出的 diff 未包含可修改的目标文件");
       }
 
-      return { ok: true, value: { kind: "patch", diff, changedFiles } };
+      return { ok: true, value: { kind: "patch", diff, changedFiles, usage } };
     },
   };
 }

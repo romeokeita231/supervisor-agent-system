@@ -88,6 +88,31 @@ function extractUsage(parsed: Record<string, unknown>): EventUsage | undefined {
   return Object.keys(usage).length === 0 ? undefined : usage;
 }
 
+const CHARS_PER_TOKEN = 4;
+
+function estimateTokens(text: string): number {
+  return Math.ceil(text.length / CHARS_PER_TOKEN);
+}
+
+export function resolveUsage(
+  usage: EventUsage | undefined,
+  inputText: string,
+  outputText: string,
+): EventUsage {
+  const inputTokens = usage?.inputTokens ?? estimateTokens(inputText);
+  const outputTokens = usage?.outputTokens ?? estimateTokens(outputText);
+  const estimated =
+    usage?.estimated === true ||
+    usage?.inputTokens === undefined ||
+    usage?.outputTokens === undefined;
+  return {
+    inputTokens,
+    outputTokens,
+    ...(usage?.costUsd === undefined ? {} : { costUsd: usage.costUsd }),
+    ...(estimated ? { estimated: true } : {}),
+  };
+}
+
 function parseChatCompletion(body: string): ChatCompletion | null {
   let parsed: unknown;
   try {

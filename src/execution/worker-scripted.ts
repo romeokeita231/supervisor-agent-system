@@ -1,3 +1,4 @@
+import type { EventUsage } from "../contracts/event";
 import type { TaskId } from "../contracts/ids";
 import type { Result } from "../contracts/result";
 import type { WorkerError, WorkerPort, WorkerRequest, WorkerResponse } from "../contracts/ports";
@@ -42,6 +43,16 @@ function invalidPlan(message: string): Result<never, ScriptedPlanError> {
   return { ok: false, error: { code: "invalid_plan", message } };
 }
 
+function parseUsage(raw: unknown): EventUsage | undefined {
+  if (!isRecord(raw)) return undefined;
+  const usage: EventUsage = {};
+  if (typeof raw.inputTokens === "number") usage.inputTokens = raw.inputTokens;
+  if (typeof raw.outputTokens === "number") usage.outputTokens = raw.outputTokens;
+  if (typeof raw.costUsd === "number") usage.costUsd = raw.costUsd;
+  if (typeof raw.estimated === "boolean") usage.estimated = raw.estimated;
+  return Object.keys(usage).length === 0 ? undefined : usage;
+}
+
 export function parseScriptedPlan(raw: string): Result<ScriptedPlan, ScriptedPlanError> {
   let parsed: unknown;
   try {
@@ -66,10 +77,15 @@ export function parseScriptedPlan(raw: string): Result<ScriptedPlan, ScriptedPla
       if (typeof response.reason !== "string") {
         return invalidPlan(`任务 ${item.taskId} 的 blocked 响应缺少 reason`);
       }
+      const usage = parseUsage(response.usage);
       responses.push({
         taskId: item.taskId,
         attemptNo: item.attemptNo,
-        response: { kind: "blocked", reason: response.reason },
+        response: {
+          kind: "blocked",
+          reason: response.reason,
+          ...(usage === undefined ? {} : { usage }),
+        },
       });
       continue;
     }
@@ -77,6 +93,7 @@ export function parseScriptedPlan(raw: string): Result<ScriptedPlan, ScriptedPla
       if (typeof response.diff !== "string" || !Array.isArray(response.changedFiles)) {
         return invalidPlan(`任务 ${item.taskId} 的 patch 响应缺少 diff 或 changedFiles`);
       }
+      const usage = parseUsage(response.usage);
       responses.push({
         taskId: item.taskId,
         attemptNo: item.attemptNo,
@@ -86,6 +103,7 @@ export function parseScriptedPlan(raw: string): Result<ScriptedPlan, ScriptedPla
           changedFiles: response.changedFiles.filter(
             (file: unknown): file is string => typeof file === "string",
           ),
+          ...(usage === undefined ? {} : { usage }),
         },
       });
       continue;

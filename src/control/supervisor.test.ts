@@ -1328,3 +1328,178 @@ describe("supervisor: 放弃顺序", () => {
     });
   });
 });
+
+type BudgetRecordedEvent = Extract<Event, { kind: "budget.recorded" }>;
+
+function budgetEvents(store: FakeStore): BudgetRecordedEvent[] {
+  return store.events.filter(
+    (event): event is BudgetRecordedEvent => event.kind === "budget.recorded",
+  );
+}
+
+function patchWithUsage(usage: EventUsage): WorkerResponse {
+  return {
+    kind: "patch",
+    diff: diffFor("export const a: number = 1;"),
+    changedFiles: [TASK_ID],
+    usage,
+  };
+}
+
+describe("supervisor: 预算记账", () => {
+  it("执行方回传用量时写一条 source 为 worker 的预算事件，累计同步到运行状态", async () => {
+    const store = new FakeStore();
+    const worker = new FakeWorker(() => patchWithUsage({ inputTokens: 100, outputTokens: 20 }));
+
+    const result = await runSupervisor(deps({ stateStore: store, worker }), input());
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("succeeded");
+
+    const budgets = budgetEvents(store);
+    expect(budgets).toHaveLength(1);
+    expect(budgets[0]).toMatchObject({
+      taskId: TASK_ID,
+      attemptNo: 1,
+      source: "worker",
+      inputTokens: 100,
+      outputTokens: 20,
+      estimated: false,
+      usedTokens: 120,
+    });
+    expect(budgets[0]!.costUsd).toBeUndefined();
+    expect(store.current.budget).toEqual({ limit: null, usedTokens: 120, estimated: false });
+
+    const kinds = store.events.map((event) => event.kind);
+    expect(kinds.indexOf("budget.recorded")).toBeLessThan(kinds.indexOf("verdict.recorded"));
+  });
+
+  it("执行方 blocked 分支同样记账后再结束任务", async () => {
+    const store = new FakeStore();
+    const worker = new FakeWorker(() => ({
+      kind: "blocked",
+      reason: "需要人确认接口契约",
+      usage: { inputTokens: 40, outputTokens: 8 },
+    }));
+
+    const result = await runSupervisor(deps({ stateStore: store, worker }), input());
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.counts.needsHuman).toBe(1);
+
+    const budgets = budgetEvents(store);
+    expect(budgets).toHaveLength(1);
+    expect(budgets[0]).toMatchObject({
+      taskId: TASK_ID,
+      attemptNo: 1,
+      source: "worker",
+      usedTokens: 48,
+    });
+    expect(store.current.budget?.usedTokens).toBe(48);
+  });
+
+  it("意图层回传用量时写一条 source 为 intent 的预算事件，且早于本尝试的判定事件", async () => {
+    const store = new FakeStore();
+    const usage: EventUsage = { inputTokens: 30, outputTokens: 6, costUsd: 0.01 };
+    const { verifiers } = chain(pass("mec"), pass("scope"), (req) =>
+      outcome(req, "intent", "pass", { usage }),
+    );
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, worker: new FakeWorker(() => patchResponse()), verifiers }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    const budgets = budgetEvents(store);
+    expect(budgets).toHaveLength(1);
+    expect(budgets[0]).toMatchObject({
+      taskId: TASK_ID,
+      attemptNo: 1,
+      source: "intent",
+      inputTokens: 30,
+      outputTokens: 6,
+      costUsd: 0.01,
+      estimated: false,
+      usedTokens: 36,
+    });
+    expect(store.current.budget).toEqual({ limit: null, usedTokens: 36, estimated: false });
+
+    const kinds = store.events.map((event) => event.kind);
+    expect(kinds.indexOf("budget.recorded")).toBeLessThan(kinds.indexOf("verdict.recorded"));
+  });
+
+  it("执行方与意图层用量依次累计，事件累计值与运行状态一致", async () => {
+    const store = new FakeStore();
+    const worker = new FakeWorker(() => patchWithUsage({ inputTokens: 100, outputTokens: 20 }));
+    const { verifiers } = chain(pass("mec"), pass("scope"), (req) =>
+      outcome(req, "intent", "pass", { usage: { inputTokens: 30, outputTokens: 6 } }),
+    );
+
+    const result = await runSupervisor(
+      deps({
+        stateStore: store,
+        worker,
+        verifiers,
+        config: { ...config(), budgetTokens: 10_000 },
+      }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    const budgets = budgetEvents(store);
+    expect(budgets.map((event) => event.source)).toEqual(["worker", "intent"]);
+    expect(budgets.map((event) => event.usedTokens)).toEqual([120, 156]);
+    expect(store.current.budget).toEqual({ limit: 10_000, usedTokens: 156, estimated: false });
+  });
+
+  it("上游没有用量时不写预算事件，运行状态累计为零", async () => {
+    const store = new FakeStore();
+
+    const result = await runSupervisor(deps({ stateStore: store }), input());
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("succeeded");
+
+    expect(budgetEvents(store)).toHaveLength(0);
+    expect(store.current.budget).toEqual({ limit: null, usedTokens: 0, estimated: false });
+  });
+
+  it("估算用量把估算标记带到预算事件与运行状态", async () => {
+    const store = new FakeStore();
+    const worker = new FakeWorker(() =>
+      patchWithUsage({ inputTokens: 50, outputTokens: 10, estimated: true }),
+    );
+
+    const result = await runSupervisor(deps({ stateStore: store, worker }), input());
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    expect(budgetEvents(store)[0]).toMatchObject({ estimated: true, usedTokens: 60 });
+    expect(store.current.budget).toEqual({ limit: null, usedTokens: 60, estimated: true });
+  });
+
+  it("执行方出错的基础设施路径不写预算事件", async () => {
+    const store = new FakeStore();
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, worker: new FailingWorker() }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.stopReason).toBe("infrastructure_error");
+
+    expect(budgetEvents(store)).toHaveLength(0);
+    expect(store.current.budget).toEqual({ limit: null, usedTokens: 0, estimated: false });
+  });
+});

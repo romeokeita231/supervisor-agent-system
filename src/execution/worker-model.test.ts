@@ -46,6 +46,17 @@ function chatResponse(content: string, status = 200): ModelHttpResponse {
   };
 }
 
+function chatResponseWithUsage(
+  content: string,
+  usage: Record<string, number>,
+  status = 200,
+): ModelHttpResponse {
+  return {
+    status,
+    body: JSON.stringify({ choices: [{ message: { role: "assistant", content } }], usage }),
+  };
+}
+
 async function makeRequest(feedback: string[] = []): Promise<WorkerRequest> {
   const dir = await mkdtemp(join(tmpdir(), "supervisor-worker-model-"));
   created.push(dir);
@@ -145,6 +156,67 @@ describe("模型执行方：响应映射", () => {
     const result = await worker.propose(await makeRequest());
 
     expect(result).toMatchObject({ ok: false, error: { code: "invalid_output" } });
+  });
+});
+
+describe("模型执行方：用量回传", () => {
+  it("patch 分支透传上游用量，不标记估算", async () => {
+    const client = fakeClient(() =>
+      chatResponseWithUsage(FENCED_DIFF, {
+        prompt_tokens: 120,
+        completion_tokens: 40,
+        cost_usd: 0.02,
+      }),
+    );
+    const worker = createModelWorkerFromEnv(BASE_ENV, client);
+
+    const result = await worker.propose(await makeRequest());
+
+    expect(result.ok).toBe(true);
+    if (!(result.ok && result.value.kind === "patch")) {
+      throw new Error("期望得到 patch 响应");
+    }
+    expect(result.value.usage).toEqual({
+      inputTokens: 120,
+      outputTokens: 40,
+      costUsd: 0.02,
+    });
+  });
+
+  it("blocked 分支也回传用量，缺输出用量时按正文估算", async () => {
+    const content = "BLOCKED: 需要确认接口契约";
+    const client = fakeClient(() => chatResponseWithUsage(content, { prompt_tokens: 200 }));
+    const worker = createModelWorkerFromEnv(BASE_ENV, client);
+
+    const result = await worker.propose(await makeRequest());
+
+    expect(result.ok).toBe(true);
+    if (!(result.ok && result.value.kind === "blocked")) {
+      throw new Error("期望得到 blocked 响应");
+    }
+    expect(result.value.usage).toEqual({
+      inputTokens: 200,
+      outputTokens: Math.ceil(content.length / 4),
+      estimated: true,
+    });
+  });
+
+  it("上游没有用量时按字符数估算并标记估算", async () => {
+    const client = fakeClient(() => chatResponse(FENCED_DIFF));
+    const worker = createModelWorkerFromEnv(BASE_ENV, client);
+
+    const result = await worker.propose(await makeRequest());
+
+    expect(result.ok).toBe(true);
+    if (!(result.ok && result.value.kind === "patch")) {
+      throw new Error("期望得到 patch 响应");
+    }
+    expect(result.value.usage).toEqual({
+      inputTokens: expect.any(Number),
+      outputTokens: Math.ceil(FENCED_DIFF.length / 4),
+      estimated: true,
+    });
+    expect(result.value.usage?.inputTokens).toBeGreaterThan(0);
   });
 });
 

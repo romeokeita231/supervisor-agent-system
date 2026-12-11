@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createModelClient,
+  resolveUsage,
   type ModelHttpClient,
   type ModelHttpRequest,
   type ModelHttpResponse,
@@ -142,5 +143,46 @@ describe("公共模型调用层：请求与响应映射", () => {
     if (!result.ok) {
       expect(result.error.message).toContain("超时");
     }
+  });
+});
+
+describe("用量解析：缺字段按字符数估算", () => {
+  it("上下游用量齐全时原样透传，不标记估算", () => {
+    expect(
+      resolveUsage({ inputTokens: 12, outputTokens: 34, costUsd: 0.5 }, "abcdefgh", "ijklmnop"),
+    ).toEqual({ inputTokens: 12, outputTokens: 34, costUsd: 0.5 });
+  });
+
+  it("上游没有用量时输入与输出都按字符数除四向上取整", () => {
+    expect(resolveUsage(undefined, "abcdefgh", "abcdefghi")).toEqual({
+      inputTokens: 2,
+      outputTokens: 3,
+      estimated: true,
+    });
+  });
+
+  it("只缺输出用量时只估算输出并标记估算", () => {
+    expect(resolveUsage({ inputTokens: 12 }, "abcdefgh", "abcdefghi")).toEqual({
+      inputTokens: 12,
+      outputTokens: 3,
+      estimated: true,
+    });
+  });
+
+  it("只缺输入用量时只估算输入并保留成本字段", () => {
+    expect(resolveUsage({ outputTokens: 5, costUsd: 0.1 }, "abcdefgh", "abcdefghi")).toEqual({
+      inputTokens: 2,
+      outputTokens: 5,
+      costUsd: 0.1,
+      estimated: true,
+    });
+  });
+
+  it("上游已标记估算时保留估算标记", () => {
+    expect(resolveUsage({ inputTokens: 12, outputTokens: 34, estimated: true }, "", "")).toEqual({
+      inputTokens: 12,
+      outputTokens: 34,
+      estimated: true,
+    });
   });
 });

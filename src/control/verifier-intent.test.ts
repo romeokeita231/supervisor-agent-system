@@ -157,16 +157,46 @@ describe("verifier-intent: 通过", () => {
   });
 
   it("通过带备注时每条观察一条 intent_note，空行忽略", async () => {
-    const result = await verifierReplying("通过带备注\n- 观察一\n\n- 观察二").verify(request());
+    const content = "通过带备注\n- 观察一\n\n- 观察二";
+    const result = await verifierReplying(content).verify(request());
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(result.value.usage).toBeUndefined();
+    expect(result.value.usage?.estimated).toBe(true);
+    expect(result.value.usage?.inputTokens).toBeGreaterThan(0);
+    expect(result.value.usage?.outputTokens).toBe(Math.ceil(content.length / 4));
     expect(result.value.verdict.outcome).toBe("pass");
     expect(result.value.verdict.reasons).toEqual([
       { code: "intent_note", detail: "观察一" },
       { code: "intent_note", detail: "观察二" },
     ]);
+  });
+});
+
+describe("verifier-intent: 用量估算", () => {
+  it("上游缺输出用量时按正文估算并保留已知输入用量", async () => {
+    const client = fakeClient(() => ok("通过", { inputTokens: 11 }));
+    const verifier = createVerifierIntent({ config: CONFIG, client });
+
+    const result = await verifier.verify(request());
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.usage).toEqual({
+      inputTokens: 11,
+      outputTokens: Math.ceil("通过".length / 4),
+      estimated: true,
+    });
+  });
+
+  it("上游没有用量时按提示词与正文字符数估算", async () => {
+    const result = await verifierReplying("通过").verify(request());
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.usage?.estimated).toBe(true);
+    expect(result.value.usage?.inputTokens).toBeGreaterThan(0);
+    expect(result.value.usage?.outputTokens).toBe(Math.ceil("通过".length / 4));
   });
 });
 
