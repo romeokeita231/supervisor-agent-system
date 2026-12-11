@@ -22,6 +22,7 @@ export default tseslint.config(
       },
     },
     rules: {
+      "unicode-bom": ["error", "never"],
       "@typescript-eslint/no-floating-promises": "error",
       "@typescript-eslint/no-unused-vars": ["error", { argsIgnorePattern: "^_" }],
     },
