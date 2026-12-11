@@ -1,4 +1,4 @@
-﻿import type { FilePath, PatchId } from "../contracts/ids";
+import type { FilePath, PatchId } from "../contracts/ids";
 import type { Policy, PolicyHit } from "../contracts/policy";
 import type { ParsedFile, ParsedScopeDiff } from "./diff";
 
