@@ -58,23 +58,27 @@ function invalidOutput(detail: string): Result<never, VerifierError> {
 }
 
 function parseProtocol(content: string): Result<Protocol, VerifierError> {
-  const lines = content
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
+  const lines = content.split(/\r?\n/);
 
-  const header = lines[0];
-  if (header === undefined) return invalidOutput("输出为空");
+  const headerIndex = lines.findIndex((line) => line.trim().length > 0);
+  if (headerIndex === -1) return invalidOutput("输出为空");
+  const header = lines[headerIndex]!.trim();
   if (header !== PASS && header !== PASS_WITH_NOTES && header !== FAIL) {
     return invalidOutput(`首行不是允许的结论: ${snippet(header)}`);
   }
 
   const notes: string[] = [];
-  for (const line of lines.slice(1)) {
+  for (const raw of lines.slice(headerIndex + 1)) {
+    if (raw.trim().length === 0) continue;
+    const line = raw.trimStart();
     if (!line.startsWith("- ")) {
       return invalidOutput(`说明行必须以 "- " 开头: ${snippet(line)}`);
     }
-    notes.push(line.slice(2).trim());
+    const note = line.slice(2).trim();
+    if (note.length === 0) {
+      return invalidOutput("说明行不能为空");
+    }
+    notes.push(note);
   }
 
   if (notes.length > MAX_NOTES) {

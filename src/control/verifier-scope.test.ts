@@ -391,6 +391,12 @@ describe("规则：scope-weakened-assertion", () => {
     expect(outcome.violations).toEqual([]);
     expect(outcome.verdict.outcome).toBe("pass");
   });
+
+  it("生产源码中删除断言不命中", async () => {
+    const outcome = await verify(edit("src/a.ts", [], ["  assert(a);"]));
+
+    expect(ids(outcome)).not.toContain(WEAKENED);
+  });
 });
 
 describe("规则：scope-ignore-comment", () => {
@@ -435,6 +441,27 @@ describe("规则：scope-new-any", () => {
     );
 
     expect(ids(outcome)).not.toContain(ANY);
+  });
+
+  it("多个文件新增类型位置 any 时每个文件各一条命中，可疑理由汇总全部路径", async () => {
+    const outcome = await verify(
+      multi(
+        edit("src/a.ts", ["const a: any = value;"]),
+        edit("src/b.ts", ["const b = value as any;"]),
+      ),
+      { targetFiles: ["src/a.ts", "src/b.ts"] },
+    );
+
+    const hits = outcome.violations.filter((hit) => hit.policyId === ANY);
+    expect(hits).toHaveLength(2);
+    expect(hits[0]?.message).toContain("src/a.ts");
+    expect(hits[1]?.message).toContain("src/b.ts");
+
+    const suspiciousReason = outcome.verdict.reasons.find(
+      (reason) => reason.code === "suspicious_change",
+    );
+    expect(suspiciousReason?.detail).toContain("src/a.ts");
+    expect(suspiciousReason?.detail).toContain("src/b.ts");
   });
 });
 

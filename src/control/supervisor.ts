@@ -18,7 +18,7 @@ import type { TaskPlan, TaskStatus, TaskStopReason } from "../contracts/task";
 import type { Verdict, VerdictLayer, VerifierOutcome } from "../contracts/verdict";
 import { groupByFile } from "../jobs/grouper";
 import { parseIntakeOutput, runIntake } from "../jobs/intake";
-import { parseChangedFilesFromDiff } from "./guard";
+import { parseChangedFilesFromDiff } from "./diff";
 import type { Verifier, VerifyRequest } from "./verifier-mech";
 
 export interface SupervisorConfig {
@@ -110,9 +110,7 @@ function scopeSignature(violations: PolicyHit[]): string {
   return `scope|${[...policies].sort().join("|")}`;
 }
 
-function intentSignature(): string {
-  return "intent|reason:intent_failed";
-}
+const INTENT_SIGNATURE = "intent|reason:intent_failed";
 
 function verdictFeedback(verdict: Verdict): string[] {
   return verdict.reasons.map((reason) => `${reason.code}: ${reason.detail}`);
@@ -131,7 +129,7 @@ async function runChain(
   verifiers: Verifier[],
   request: VerifyRequest,
   task: TaskState,
-  config: SupervisorConfig,
+  config: Pick<SupervisorConfig, "maxAttemptsPerTask" | "maxConsecutiveSameError">,
 ): Promise<{ checked: CheckedLayer[]; decision: ChainDecision }> {
   const checked: CheckedLayer[] = [];
   const lastAttempt = task.attemptCount >= config.maxAttemptsPerTask;
@@ -172,7 +170,7 @@ async function runChain(
     }
 
     if (verifier.layer === "scope") {
-      if (outcome.violations.some((hit) => hit.severity === "out_of_scope")) {
+      if (outcome.verdict.reasons.some((reason) => reason.code === "change_outside_target_files")) {
         return {
           checked,
           decision: {
@@ -185,7 +183,9 @@ async function runChain(
         };
       }
 
-      const suspicious = outcome.violations.some((hit) => hit.severity === "suspicious");
+      const suspicious = outcome.verdict.reasons.some(
+        (reason) => reason.code === "suspicious_change",
+      );
       if (!suspicious) continue;
 
       trackSignature(task, scopeSignature(outcome.violations));
@@ -227,7 +227,7 @@ async function runChain(
       };
     }
 
-    trackSignature(task, intentSignature());
+    trackSignature(task, INTENT_SIGNATURE);
     if (task.consecutiveSameErrorCount >= config.maxConsecutiveSameError || lastAttempt) {
       return {
         checked,
@@ -243,7 +243,7 @@ async function runChain(
     return { checked, decision: { kind: "retry", layer: "intent", messages } };
   }
 
-  return { checked, decision: { kind: "accept" } };
+  return { checked, decision: { kind: "infra", message: "判定链未执行意图层" } };
 }
 
 function buildBaseline(diagnostics: BaselineDiagnostics["diagnostics"]): BaselineDiagnostics {

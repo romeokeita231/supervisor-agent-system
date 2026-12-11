@@ -929,6 +929,36 @@ function baselineRunner(files: string[]): FakeRunner {
   );
 }
 
+describe("supervisor: 判定链未执行意图层", () => {
+  it("默认配置下判定链只有机械层通过时任务 needs_human/infrastructure_error，只写机械层事件", async () => {
+    const store = new FakeStore();
+    const workspace = new FakeWorkspace();
+
+    const result = await runSupervisor(
+      deps({
+        stateStore: store,
+        workspace,
+        worker: new FakeWorker(() => patchResponse()),
+        verifiers: [new FakeVerifier("mec", pass("mec"))],
+      }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("needs_human");
+    expect(result.value.stopReason).toBe("infrastructure_error");
+    expect(workspace.acceptCalls).toBe(0);
+
+    expect(verdictEvents(store).map((event) => event.verdict?.layer)).toEqual(["mec"]);
+
+    const finished = taskFinishedEvents(store)[0]!;
+    expect(finished.status).toBe("needs_human");
+    expect(finished.taskStopReason).toBe("infrastructure_error");
+    expect(finished.acceptedPatchIds).toEqual([]);
+  });
+});
+
 describe("supervisor: 多任务串行", () => {
   it("按 taskOrder 顺序逐个处理三个任务，每个任务三层通过", async () => {
     const store = new FakeStore();

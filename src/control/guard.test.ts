@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseChangedFilesFromDiff } from "./guard";
+import { parseChangedFilesFromDiff } from "./diff";
 
 function diffFor(path: string, added: string[], removed: string[] = []): string {
   return [

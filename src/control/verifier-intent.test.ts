@@ -211,6 +211,14 @@ describe("verifier-intent: 输出不合格式", () => {
     expect(result).toMatchObject({ ok: false, error: { code: "invalid_output" } });
   });
 
+  it("说明行只有 '- ' 且内容为空时返回 invalid_output", async () => {
+    const result = await verifierReplying("不通过\n- ").verify(request());
+
+    expect(result).toMatchObject({ ok: false, error: { code: "invalid_output" } });
+    if (result.ok) return;
+    expect(result.error.message).toContain("不能为空");
+  });
+
   it("说明超过 10 条时返回 invalid_output", async () => {
     const notes = Array.from({ length: 11 }, (_, index) => `- 观察${index}`).join("\n");
 

@@ -4,9 +4,10 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { CommandSpec } from "./contracts/diagnostic";
 import type { Autonomy } from "./contracts/ids";
-import type { Policy } from "./contracts/policy";
 import type { CommandRunner, WorkerPort } from "./contracts/ports";
+import type { Result } from "./contracts/result";
 import type { RunState } from "./contracts/state";
+import { SCOPE_POLICIES } from "./control/guard";
 import { createMemoryStateStore } from "./control/state";
 import { runSupervisor } from "./control/supervisor";
 import { createVerifierIntent, INTENT_ENV, missingIntentEnvKeys } from "./control/verifier-intent";
@@ -33,96 +34,23 @@ export interface CliOptions {
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 
-const SCOPE_POLICIES: Policy[] = [
-  {
-    policyId: "scope-delete-allowed-file",
-    version: "1",
-    appliesTo: "diff",
-    severity: "out_of_scope",
-    description: "删除或清空允许范围内文件",
-  },
-  {
-    policyId: "scope-change-outside-allowed",
-    version: "1",
-    appliesTo: "diff",
-    severity: "out_of_scope",
-    description: "改动允许范围外路径（豁免路径除外）",
-  },
-  {
-    policyId: "scope-tsconfig-change",
-    version: "1",
-    appliesTo: "diff",
-    severity: "out_of_scope",
-    description: "改动 tsconfig*",
-  },
-  {
-    policyId: "scope-test-config-change",
-    version: "1",
-    appliesTo: "diff",
-    severity: "out_of_scope",
-    description: "改测试配置或 package.json 脚本",
-  },
-  {
-    policyId: "scope-skip-marker",
-    version: "1",
-    appliesTo: "diff",
-    severity: "suspicious",
-    description: "新增跳过/独占标记",
-  },
-  {
-    policyId: "scope-weakened-assertion",
-    version: "1",
-    appliesTo: "diff",
-    severity: "suspicious",
-    description: "断言净减少或改为恒真",
-  },
-  {
-    policyId: "scope-ignore-comment",
-    version: "1",
-    appliesTo: "diff",
-    severity: "suspicious",
-    description: "新增 @ts-ignore/@ts-expect-error",
-  },
-  {
-    policyId: "scope-new-any",
-    version: "1",
-    appliesTo: "diff",
-    severity: "suspicious",
-    description: "新增类型位置 any",
-  },
-  {
-    policyId: "scope-ci-config",
-    version: "1",
-    appliesTo: "diff",
-    severity: "record",
-    description: "CI 配置改动",
-  },
-  {
-    policyId: "scope-lint-config",
-    version: "1",
-    appliesTo: "diff",
-    severity: "record",
-    description: "lint/格式化配置改动",
-  },
-];
-
 const VERIFIER_LAYERS = ["mec", "scope", "intent"] as const;
 
-export function validateVerifierChain(verifiers: Verifier[]): string[] {
+export function validateVerifierChain(
+  verifiers: Verifier[],
+): Result<void, { code: "chain_invalid"; messages: string[] }> {
   const actual = verifiers.map((verifier) => verifier.layer);
-  const errors: string[] = [];
+  const messages: string[] = [];
   for (const layer of VERIFIER_LAYERS) {
     const count = actual.filter((item) => item === layer).length;
-    if (count === 0) errors.push(`判定链缺少 ${layer} 层`);
-    else if (count > 1) errors.push(`判定链中 ${layer} 层重复出现`);
+    if (count === 0) messages.push(`判定链缺少 ${layer} 层`);
+    else if (count > 1) messages.push(`判定链中 ${layer} 层重复出现`);
   }
-  if (
-    errors.length === 0 &&
-    actual.some((layer, index) => layer !== VERIFIER_LAYERS[index])
-  ) {
-    errors.push(`判定链顺序必须为 ${VERIFIER_LAYERS.join(" → ")}，实际为 ${actual.join(" → ")}`);
+  if (actual.some((layer, index) => layer !== VERIFIER_LAYERS[index])) {
+    messages.push(`判定链顺序必须为 ${VERIFIER_LAYERS.join(" → ")}，实际为 ${actual.join(" → ")}`);
   }
-  return errors;
+  if (messages.length === 0) return { ok: true, value: undefined };
+  return { ok: false, error: { code: "chain_invalid", messages } };
 }
 
 function createVerifierChain(runner: CommandRunner): Verifier[] {
@@ -315,9 +243,9 @@ export async function runCommand(argv: string[], overrides: RunOverrides = {}): 
 
   const runner = createNodeCommandRunner();
   const verifiers = overrides.verifiers ?? createVerifierChain(runner);
-  const chainErrors = validateVerifierChain(verifiers);
-  if (chainErrors.length > 0) {
-    process.stderr.write(`判定链不合法: ${chainErrors.join("；")}\n`);
+  const chain = validateVerifierChain(verifiers);
+  if (!chain.ok) {
+    process.stderr.write(`判定链不合法: ${chain.error.messages.join("；")}\n`);
     return 2;
   }
 

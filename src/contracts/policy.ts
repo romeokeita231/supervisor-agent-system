@@ -16,8 +16,3 @@ export interface PolicyHit {
   message: string;
   evidenceRef: EvidenceRef;
 }
-
-export interface GuardResult {
-  passed: boolean;
-  violations: PolicyHit[];
-}

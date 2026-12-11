@@ -9,7 +9,7 @@ import type {
   VerdictEvent,
 } from "./event";
 import type { Patch } from "./patch";
-import type { GuardResult, Policy, PolicyHit } from "./policy";
+import type { Policy, PolicyHit } from "./policy";
 import type { RunState, TaskState } from "./state";
 import type { Verdict, VerdictReason, VerifierOutcome } from "./verdict";
 
@@ -128,8 +128,6 @@ const policyHits: PolicyHit[] = policies.map((policy) => ({
   message: policy.description,
   evidenceRef: { kind: "diff", path: "patches/sha256-def.diff" },
 }));
-
-const guardResult: GuardResult = { passed: false, violations: [policyHit] };
 
 const patch: Patch = {
   patchId: "sha256:def",
@@ -263,7 +261,6 @@ const samples: Array<{ name: string; value: unknown }> = [
   ...policies.map((policy) => ({ name: `Policy(${policy.severity})`, value: policy })),
   ...policyHits.map((hit) => ({ name: `PolicyHit(${hit.severity})`, value: hit })),
   { name: "PolicyHit", value: policyHit },
-  { name: "GuardResult", value: guardResult },
   { name: "Patch", value: patch },
   { name: "TaskState", value: taskState },
   { name: "TaskState(suspicious_unresolved)", value: suspiciousUnresolvedTaskState },

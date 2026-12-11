@@ -147,4 +147,14 @@ describe("cli run: 开跑前校验", () => {
     expect(code).toBe(2);
     expect(stderr).toContain("顺序");
   });
+
+  it("判定链层重复时退出码 2，同时报重复与顺序错误", async () => {
+    const code = await runCommand(["--worker", "scripted"], {
+      verifiers: [fakeVerifier("mec"), fakeVerifier("mec"), fakeVerifier("intent")],
+    });
+
+    expect(code).toBe(2);
+    expect(stderr).toContain("重复");
+    expect(stderr).toContain("顺序");
+  });
 });

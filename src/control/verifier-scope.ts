@@ -2,7 +2,8 @@ import type { EvidenceRef } from "../contracts/diagnostic";
 import type { Policy } from "../contracts/policy";
 import type { Result } from "../contracts/result";
 import type { Verdict, VerdictReason, VerifierOutcome } from "../contracts/verdict";
-import { deriveAllowedScope, evaluateScopeRules, parseScopeDiff } from "./guard";
+import { parseScopeDiff } from "./diff";
+import { deriveAllowedScope, evaluateScopeRules } from "./guard";
 import type { Verifier, VerifierError, VerifyRequest } from "./verifier-mech";
 
 export function createVerifierScope(policies: Policy[]): Verifier {
