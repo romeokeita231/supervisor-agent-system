@@ -73,19 +73,23 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
+export function parseUsageRecord(raw: unknown): EventUsage | undefined {
+  if (!isRecord(raw)) return undefined;
+  const usage: EventUsage = {};
+  if (typeof raw.inputTokens === "number") usage.inputTokens = raw.inputTokens;
+  if (typeof raw.outputTokens === "number") usage.outputTokens = raw.outputTokens;
+  if (typeof raw.costUsd === "number") usage.costUsd = raw.costUsd;
+  if (typeof raw.estimated === "boolean") usage.estimated = raw.estimated;
+  return Object.keys(usage).length === 0 ? undefined : usage;
+}
+
 function extractUsage(parsed: Record<string, unknown>): EventUsage | undefined {
   if (!isRecord(parsed.usage)) return undefined;
-  const usage: EventUsage = {};
-  if (typeof parsed.usage.prompt_tokens === "number") {
-    usage.inputTokens = parsed.usage.prompt_tokens;
-  }
-  if (typeof parsed.usage.completion_tokens === "number") {
-    usage.outputTokens = parsed.usage.completion_tokens;
-  }
-  if (typeof parsed.usage.cost_usd === "number") {
-    usage.costUsd = parsed.usage.cost_usd;
-  }
-  return Object.keys(usage).length === 0 ? undefined : usage;
+  return parseUsageRecord({
+    inputTokens: parsed.usage.prompt_tokens,
+    outputTokens: parsed.usage.completion_tokens,
+    costUsd: parsed.usage.cost_usd,
+  });
 }
 
 const CHARS_PER_TOKEN = 4;

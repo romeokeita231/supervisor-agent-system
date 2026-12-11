@@ -63,4 +63,32 @@ describe("parseScriptedPlan", () => {
     });
     expect(result.value.responses[1]?.response).toEqual({ kind: "blocked", reason: "不确定" });
   });
+
+  it("usage 只给一侧 token 时返回 invalid_plan，避免部分用量进入账本", () => {
+    const usages: unknown[] = [{ outputTokens: 5 }, { inputTokens: 10 }, { inputTokens: 10, outputTokens: "5" }];
+
+    for (const usage of usages) {
+      const result = parseScriptedPlan(
+        JSON.stringify({
+          responses: [
+            {
+              taskId: "a.ts",
+              attemptNo: 1,
+              response: {
+                kind: "patch",
+                diff: "diff --git a/a.ts b/a.ts\n",
+                changedFiles: ["a.ts"],
+                usage,
+              },
+            },
+          ],
+        }),
+      );
+
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+      expect(result.error.code).toBe("invalid_plan");
+      expect(result.error.message).toContain("inputTokens");
+    }
+  });
 });

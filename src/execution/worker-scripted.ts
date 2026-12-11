@@ -2,6 +2,7 @@ import type { EventUsage } from "../contracts/event";
 import type { TaskId } from "../contracts/ids";
 import type { Result } from "../contracts/result";
 import type { WorkerError, WorkerPort, WorkerRequest, WorkerResponse } from "../contracts/ports";
+import { parseUsageRecord } from "./model-client";
 
 export interface ScriptedResponse {
   taskId: TaskId;
@@ -43,14 +44,21 @@ function invalidPlan(message: string): Result<never, ScriptedPlanError> {
   return { ok: false, error: { code: "invalid_plan", message } };
 }
 
-function parseUsage(raw: unknown): EventUsage | undefined {
-  if (!isRecord(raw)) return undefined;
-  const usage: EventUsage = {};
-  if (typeof raw.inputTokens === "number") usage.inputTokens = raw.inputTokens;
-  if (typeof raw.outputTokens === "number") usage.outputTokens = raw.outputTokens;
-  if (typeof raw.costUsd === "number") usage.costUsd = raw.costUsd;
-  if (typeof raw.estimated === "boolean") usage.estimated = raw.estimated;
-  return Object.keys(usage).length === 0 ? undefined : usage;
+function parseUsageRecordFor(
+  raw: unknown,
+  taskId: string,
+): Result<EventUsage | undefined, ScriptedPlanError> {
+  if (raw === undefined) return { ok: true, value: undefined };
+  if (
+    !isRecord(raw) ||
+    typeof raw.inputTokens !== "number" ||
+    typeof raw.outputTokens !== "number"
+  ) {
+    return invalidPlan(
+      `任务 ${taskId} 的 usage 必须同时包含数字型 inputTokens 与 outputTokens`,
+    );
+  }
+  return { ok: true, value: parseUsageRecord(raw) };
 }
 
 export function parseScriptedPlan(raw: string): Result<ScriptedPlan, ScriptedPlanError> {
@@ -77,14 +85,15 @@ export function parseScriptedPlan(raw: string): Result<ScriptedPlan, ScriptedPla
       if (typeof response.reason !== "string") {
         return invalidPlan(`任务 ${item.taskId} 的 blocked 响应缺少 reason`);
       }
-      const usage = parseUsage(response.usage);
+      const usage = parseUsageRecordFor(response.usage, item.taskId);
+      if (!usage.ok) return usage;
       responses.push({
         taskId: item.taskId,
         attemptNo: item.attemptNo,
         response: {
           kind: "blocked",
           reason: response.reason,
-          ...(usage === undefined ? {} : { usage }),
+          ...(usage.value === undefined ? {} : { usage: usage.value }),
         },
       });
       continue;
@@ -93,7 +102,8 @@ export function parseScriptedPlan(raw: string): Result<ScriptedPlan, ScriptedPla
       if (typeof response.diff !== "string" || !Array.isArray(response.changedFiles)) {
         return invalidPlan(`任务 ${item.taskId} 的 patch 响应缺少 diff 或 changedFiles`);
       }
-      const usage = parseUsage(response.usage);
+      const usage = parseUsageRecordFor(response.usage, item.taskId);
+      if (!usage.ok) return usage;
       responses.push({
         taskId: item.taskId,
         attemptNo: item.attemptNo,
@@ -103,7 +113,7 @@ export function parseScriptedPlan(raw: string): Result<ScriptedPlan, ScriptedPla
           changedFiles: response.changedFiles.filter(
             (file: unknown): file is string => typeof file === "string",
           ),
-          ...(usage === undefined ? {} : { usage }),
+          ...(usage.value === undefined ? {} : { usage: usage.value }),
         },
       });
       continue;

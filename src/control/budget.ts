@@ -14,11 +14,20 @@ export interface BudgetRecord {
   exhausted: boolean;
 }
 
+export interface UsageBasis {
+  inputChars: number;
+  outputChars: number;
+}
+
 export interface BudgetLedger {
-  record(usage: EventUsage): BudgetRecord;
+  record(usage: EventUsage, basis?: UsageBasis): BudgetRecord;
   snapshot(): BudgetState;
   isExhausted(): boolean;
 }
+
+const CHARS_PER_TOKEN = 4;
+
+const estimateFromChars = (chars: number): number => Math.ceil(chars / CHARS_PER_TOKEN);
 
 export function createBudgetLedger(limit: number | null): BudgetLedger {
   let usedTokens = 0;
@@ -27,10 +36,15 @@ export function createBudgetLedger(limit: number | null): BudgetLedger {
   const isExhausted = (): boolean => limit !== null && usedTokens >= limit;
 
   return {
-    record(usage) {
-      const inputTokens = usage.inputTokens ?? 0;
-      const outputTokens = usage.outputTokens ?? 0;
-      const entryEstimated = usage.estimated === true;
+    record(usage, basis) {
+      const inputTokens =
+        usage.inputTokens ?? (basis === undefined ? 0 : estimateFromChars(basis.inputChars));
+      const outputTokens =
+        usage.outputTokens ?? (basis === undefined ? 0 : estimateFromChars(basis.outputChars));
+      const entryEstimated =
+        usage.estimated === true ||
+        usage.inputTokens === undefined ||
+        usage.outputTokens === undefined;
       usedTokens += inputTokens + outputTokens;
       estimated = estimated || entryEstimated;
       return {

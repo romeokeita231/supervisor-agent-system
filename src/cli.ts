@@ -134,18 +134,29 @@ export interface RunOptions extends CliOptions {
   budgetTokens: number | null;
 }
 
-function parseBudgetTokens(value: string | undefined): number {
+export type RunOptionsError = { code: "invalid_arguments"; message: string };
+
+function invalidArguments(message: string): Result<never, RunOptionsError> {
+  return { ok: false, error: { code: "invalid_arguments", message } };
+}
+
+function parseBudgetTokens(value: string | undefined): Result<number, RunOptionsError> {
   if (value === undefined) {
-    throw new Error("预算参数错误: --budget-tokens 缺少参数值");
+    return invalidArguments("预算参数错误: --budget-tokens 缺少参数值");
   }
   const parsed = /^\d+$/.test(value) ? Number(value) : Number.NaN;
   if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-    throw new Error(`预算参数错误: --budget-tokens 必须是正整数，收到 ${JSON.stringify(value)}`);
+    return invalidArguments(
+      `预算参数错误: --budget-tokens 必须是正整数，收到 ${JSON.stringify(value)}`,
+    );
   }
-  return parsed;
+  return { ok: true, value: parsed };
 }
 
-function resolveRunOptions(argv: string[], processCwd: string): RunOptions {
+function resolveRunOptions(
+  argv: string[],
+  processCwd: string,
+): Result<RunOptions, RunOptionsError> {
   let repoRoot: string | undefined;
   let baseRef: string | undefined;
   let commandLine: string | undefined;
@@ -153,13 +164,15 @@ function resolveRunOptions(argv: string[], processCwd: string): RunOptions {
   let planPath: string | undefined;
   let budgetTokens: number | null = null;
 
-  const assign = (name: string, value: string | undefined): void => {
+  const assign = (name: string, value: string | undefined): Result<void, RunOptionsError> => {
     if (name === "budget-tokens") {
-      budgetTokens = parseBudgetTokens(value);
-      return;
+      const parsed = parseBudgetTokens(value);
+      if (!parsed.ok) return parsed;
+      budgetTokens = parsed.value;
+      return { ok: true, value: undefined };
     }
     if (value === undefined) {
-      throw new Error(`缺少参数值: --${name}`);
+      return invalidArguments(`缺少参数值: --${name}`);
     }
     switch (name) {
       case "repo":
@@ -178,15 +191,17 @@ function resolveRunOptions(argv: string[], processCwd: string): RunOptions {
         planPath = value;
         break;
       default:
-        throw new Error(`未知参数: --${name}`);
+        return invalidArguments(`未知参数: --${name}`);
     }
+    return { ok: true, value: undefined };
   };
 
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]!;
     const inline = /^--([^=]+)=(.*)$/.exec(arg);
     if (inline !== null) {
-      assign(inline[1]!, inline[2]!);
+      const assigned = assign(inline[1]!, inline[2]!);
+      if (!assigned.ok) return assigned;
       continue;
     }
     if (arg.startsWith("--")) {
@@ -194,39 +209,43 @@ function resolveRunOptions(argv: string[], processCwd: string): RunOptions {
       if (value !== undefined) {
         index += 1;
       }
-      assign(arg.slice(2), value);
+      const assigned = assign(arg.slice(2), value);
+      if (!assigned.ok) return assigned;
       continue;
     }
     if (arg.startsWith("-")) {
-      throw new Error(`未知参数: ${arg}`);
+      return invalidArguments(`未知参数: ${arg}`);
     }
     if (repoRoot === undefined) {
       repoRoot = arg;
     } else {
-      throw new Error(`多余的参数: ${arg}`);
+      return invalidArguments(`多余的参数: ${arg}`);
     }
   }
 
   const resolvedRoot = resolve(processCwd, repoRoot ?? processCwd);
   const tokens = commandLine === undefined ? ["npx", "tsc", "--noEmit"] : splitCommandLine(commandLine);
   if (tokens.length === 0) {
-    throw new Error("--command 不能为空");
+    return invalidArguments("--command 不能为空");
   }
 
   return {
-    repoRoot: resolvedRoot,
-    baseRef: baseRef ?? "HEAD",
-    command: {
-      command: tokens[0]!,
-      args: tokens.slice(1),
-      cwd: resolvedRoot,
-      timeoutMs: DEFAULT_TIMEOUT_MS,
+    ok: true,
+    value: {
+      repoRoot: resolvedRoot,
+      baseRef: baseRef ?? "HEAD",
+      command: {
+        command: tokens[0]!,
+        args: tokens.slice(1),
+        cwd: resolvedRoot,
+        timeoutMs: DEFAULT_TIMEOUT_MS,
+      },
+      autonomy: "L3",
+      eventLogPath: join(resolvedRoot, ".supervisor", "events.jsonl"),
+      worker,
+      planPath,
+      budgetTokens,
     },
-    autonomy: "L3",
-    eventLogPath: join(resolvedRoot, ".supervisor", "events.jsonl"),
-    worker,
-    planPath,
-    budgetTokens,
   };
 }
 
@@ -253,13 +272,12 @@ export interface RunOverrides {
 }
 
 export async function runCommand(argv: string[], overrides: RunOverrides = {}): Promise<number> {
-  let options: RunOptions;
-  try {
-    options = resolveRunOptions(argv, process.cwd());
-  } catch (error) {
-    process.stderr.write(`参数错误: ${error instanceof Error ? error.message : String(error)}\n`);
+  const resolved = resolveRunOptions(argv, process.cwd());
+  if (!resolved.ok) {
+    process.stderr.write(`参数错误: ${resolved.error.message}\n`);
     return 2;
   }
+  const options = resolved.value;
 
   const runner = createNodeCommandRunner();
   const verifiers = overrides.verifiers ?? createVerifierChain(runner);

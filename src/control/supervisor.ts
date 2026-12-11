@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { BaselineDiagnostics, CommandSpec } from "../contracts/diagnostic";
 import type { Event, EventUsage } from "../contracts/event";
-import type { Autonomy, IsoTimestamp } from "../contracts/ids";
+import type { Autonomy, IsoTimestamp, TaskId } from "../contracts/ids";
 import type { ArtifactRef, Patch } from "../contracts/patch";
 import type { PolicyHit } from "../contracts/policy";
 import type { CommandRunner, WorkerPort, WorkspacePort } from "../contracts/ports";
@@ -347,7 +347,7 @@ export async function runSupervisor(
   const recordBudget = async (
     source: "worker" | "intent",
     usage: EventUsage,
-    taskId: string,
+    taskId: TaskId,
     attemptNo: number,
   ): Promise<boolean> => {
     const { entry } = ledger.record(usage);
@@ -369,7 +369,7 @@ export async function runSupervisor(
 
   const recordIntentUsage = async (
     checked: CheckedLayer[],
-    taskId: string,
+    taskId: TaskId,
     attemptNo: number,
   ): Promise<boolean> => {
     for (const { layer, outcome } of checked) {
@@ -568,6 +568,8 @@ export async function runSupervisor(
         break;
       }
 
+      const exhausted = ledger.isExhausted();
+
       if (decision.kind === "accept") {
         const accepted = await deps.workspace.acceptPatch(handle, patch);
         if (!accepted.ok) {
@@ -577,14 +579,16 @@ export async function runSupervisor(
           break;
         }
         task.acceptedPatchIds.push(patch.patchId);
-        if (!ledger.isExhausted()) {
+        if (exhausted) {
+          stopForBudget(task);
+        } else {
           task.status = "succeeded";
           task.taskStopReason = null;
-          break;
         }
+        break;
       }
 
-      if (ledger.isExhausted()) {
+      if (exhausted) {
         stopForBudget(task);
         break;
       }
@@ -594,11 +598,9 @@ export async function runSupervisor(
         continue;
       }
 
-      if (decision.kind === "stop") {
-        task.status = decision.status;
-        task.taskStopReason = decision.stopReason;
-        finished = true;
-      }
+      task.status = decision.status;
+      task.taskStopReason = decision.stopReason;
+      finished = true;
     }
 
     if (infrastructureError !== null) {
