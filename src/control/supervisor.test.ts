@@ -302,7 +302,7 @@ type TaskStartedEvent = Extract<Event, { kind: "task.started" }>;
 type TaskFinishedEvent = Extract<Event, { kind: "task.finished" }>;
 type RunStoppedEvent = Extract<Event, { kind: "run.stopped" }>;
 
-function verdictEvents(store: FakeStore): VerdictEvent[] {
+function verdictEvents(store: { events: Event[] }): VerdictEvent[] {
   return store.events.filter((event): event is VerdictEvent => event.kind === "verdict.recorded");
 }
 
@@ -1290,6 +1290,32 @@ describe("supervisor: 基础设施错误", () => {
 
     expectInfrastructureStop(store, result);
   });
+
+  it("执行方预算事件写入失败 → needs_human/infrastructure_error，run 停机", async () => {
+    const store = new FailingEventStore((event) => event.kind === "budget.recorded");
+    const worker = new FakeWorker(() => patchWithUsage({ inputTokens: 100, outputTokens: 20 }));
+
+    const result = await runSupervisor(deps({ stateStore: store, worker }), input());
+
+    expectInfrastructureStop(store, result);
+    expect(budgetEvents(store)).toHaveLength(0);
+  });
+
+  it("意图层预算事件写入失败 → needs_human/infrastructure_error，不写意图层判定事件", async () => {
+    const store = new FailingEventStore(
+      (event) => event.kind === "budget.recorded" && event.source === "intent",
+    );
+    const worker = new FakeWorker(() => patchWithUsage({ inputTokens: 100, outputTokens: 20 }));
+    const { verifiers } = chain(pass("mec"), pass("scope"), (req) =>
+      outcome(req, "intent", "pass", { usage: { inputTokens: 30, outputTokens: 6 } }),
+    );
+
+    const result = await runSupervisor(deps({ stateStore: store, worker, verifiers }), input());
+
+    expectInfrastructureStop(store, result);
+    expect(budgetEvents(store).map((event) => event.source)).toEqual(["worker"]);
+    expect(verdictEvents(store)).toHaveLength(0);
+  });
 });
 
 describe("supervisor: 放弃顺序", () => {
@@ -1331,7 +1357,7 @@ describe("supervisor: 放弃顺序", () => {
 
 type BudgetRecordedEvent = Extract<Event, { kind: "budget.recorded" }>;
 
-function budgetEvents(store: FakeStore): BudgetRecordedEvent[] {
+function budgetEvents(store: { events: Event[] }): BudgetRecordedEvent[] {
   return store.events.filter(
     (event): event is BudgetRecordedEvent => event.kind === "budget.recorded",
   );
