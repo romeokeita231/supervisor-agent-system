@@ -1503,3 +1503,267 @@ describe("supervisor: 预算记账", () => {
     expect(store.current.budget).toEqual({ limit: null, usedTokens: 0, estimated: false });
   });
 });
+
+describe("supervisor: 预算熔断", () => {
+  function budgetConfig(limit: number): SupervisorConfig {
+    return { ...config(), budgetTokens: limit };
+  }
+
+  it("超限但判定通过时先验收补丁，再以 budget_exhausted 停机且产物照常产生", async () => {
+    const store = new FakeStore();
+    const workspace = new FakeWorkspace();
+    const worker = new FakeWorker(() => patchWithUsage({ inputTokens: 100, outputTokens: 20 }));
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, workspace, worker, config: budgetConfig(50) }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("needs_human");
+    expect(result.value.stopReason).toBe("budget_exhausted");
+    expect(result.value.counts).toEqual({ succeeded: 0, failed: 0, needsHuman: 1, pending: 0 });
+    expect(result.value.budget).toEqual({ limit: 50, usedTokens: 120, estimated: false });
+    expect(result.value.artifact).toEqual({ kind: "branch", ref: `supervisor/${RUN_ID}` });
+
+    expect(verdictEvents(store).map((event) => event.verdict?.layer)).toEqual([
+      "mec",
+      "scope",
+      "intent",
+    ]);
+    expect(workspace.acceptCalls).toBe(1);
+    expect(workspace.produceCalls).toBe(1);
+    expect(workspace.closeCalls).toBe(1);
+
+    const finished = taskFinishedEvents(store)[0]!;
+    expect(finished).toMatchObject({
+      status: "needs_human",
+      taskStopReason: "budget_exhausted",
+      attempts: 1,
+      acceptedPatchIds: [EXPECTED_PATCH_ID],
+    });
+
+    const stopped = runStoppedEvent(store)!;
+    expect(stopped).toMatchObject({
+      status: "needs_human",
+      stopReason: "budget_exhausted",
+      acceptedPatchIds: [EXPECTED_PATCH_ID],
+      finalCheck: { ran: true, ok: true, errorCount: 0 },
+      budget: { limit: 50, used: 120, estimated: false },
+    });
+    expect(store.current.status).toBe("needs_human");
+    expect(store.current.stopReason).toBe("budget_exhausted");
+    expect(store.current.budget).toEqual({ limit: 50, usedTokens: 120, estimated: false });
+  });
+
+  it("机械层失败且已超限时预算耗尽优先于退回，只执行一次尝试", async () => {
+    const store = new FakeStore();
+    const workspace = new FakeWorkspace();
+    const worker = new FakeWorker(() => patchWithUsage({ inputTokens: 100, outputTokens: 20 }));
+    const { verifiers } = chain((req) =>
+      outcome(req, "mec", "fail", { reasons: [remaining()] }),
+    );
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, workspace, worker, verifiers, config: budgetConfig(50) }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("needs_human");
+    expect(result.value.stopReason).toBe("budget_exhausted");
+    expect(worker.requests).toHaveLength(1);
+    expect(workspace.acceptCalls).toBe(0);
+
+    expect(verdictEvents(store).map((event) => event.verdict?.layer)).toEqual(["mec"]);
+
+    const finished = taskFinishedEvents(store)[0]!;
+    expect(finished).toMatchObject({
+      status: "needs_human",
+      taskStopReason: "budget_exhausted",
+      attempts: 1,
+      acceptedPatchIds: [],
+    });
+    expect(runStoppedEvent(store)?.stopReason).toBe("budget_exhausted");
+  });
+
+  it("第二轮超限时预算耗尽优先于 same_error_twice", async () => {
+    const store = new FakeStore();
+    const worker = new FakeWorker(() => patchWithUsage({ inputTokens: 80, outputTokens: 20 }));
+    const { verifiers } = chain((req) =>
+      outcome(req, "mec", "fail", { reasons: [remaining()] }),
+    );
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, worker, verifiers, config: budgetConfig(150) }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("needs_human");
+    expect(result.value.stopReason).toBe("budget_exhausted");
+    expect(worker.requests).toHaveLength(2);
+    expect(result.value.budget).toEqual({ limit: 150, usedTokens: 200, estimated: false });
+
+    const finished = taskFinishedEvents(store)[0]!;
+    expect(finished).toMatchObject({
+      taskStopReason: "budget_exhausted",
+      attempts: 2,
+    });
+  });
+
+  it("第三轮超限时预算耗尽优先于 max_attempts", async () => {
+    const store = new FakeStore();
+    const worker = new FakeWorker(() => patchWithUsage({ inputTokens: 80, outputTokens: 20 }));
+    const codes = ["TS2322", "TS2345", "TS7006"];
+    const { verifiers } = chain((req, index) =>
+      outcome(req, "mec", "fail", { reasons: [remaining(TASK_ID, codes[index]!)] }),
+    );
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, worker, verifiers, config: budgetConfig(250) }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("needs_human");
+    expect(result.value.stopReason).toBe("budget_exhausted");
+    expect(worker.requests).toHaveLength(3);
+
+    const finished = taskFinishedEvents(store)[0]!;
+    expect(finished).toMatchObject({
+      taskStopReason: "budget_exhausted",
+      attempts: 3,
+    });
+  });
+
+  it("预算耗尽中断任务循环，剩余任务保持 pending 且终检照常执行", async () => {
+    const store = new FakeStore();
+    const files = ["src/a.ts", "src/b.ts", "src/c.ts"];
+    const worker = new FakeWorker(() => patchWithUsage({ inputTokens: 100, outputTokens: 20 }));
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, runner: baselineRunner(files), worker, config: budgetConfig(50) }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("needs_human");
+    expect(result.value.stopReason).toBe("budget_exhausted");
+    expect(result.value.counts).toEqual({ succeeded: 0, failed: 0, needsHuman: 1, pending: 2 });
+
+    expect(worker.requests.map((req) => req.taskId)).toEqual(["src/a.ts"]);
+    expect(taskFinishedEvents(store).map((event) => event.taskId)).toEqual(["src/a.ts"]);
+    expect(store.current.tasks["src/b.ts"]!.status).toBe("pending");
+    expect(store.current.tasks["src/c.ts"]!.status).toBe("pending");
+
+    const stopped = runStoppedEvent(store)!;
+    expect(stopped.finalCheck.ran).toBe(true);
+    expect(stopped.counts).toEqual({ succeeded: 0, failed: 0, needsHuman: 1, pending: 2 });
+  });
+
+  it("运行结束事件、运行状态与预算事件三处累计一致", async () => {
+    const store = new FakeStore();
+    const worker = new FakeWorker(() => patchWithUsage({ inputTokens: 100, outputTokens: 20 }));
+    const { verifiers } = chain(pass("mec"), pass("scope"), (req) =>
+      outcome(req, "intent", "pass", { usage: { inputTokens: 30, outputTokens: 6 } }),
+    );
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, worker, verifiers, config: budgetConfig(50) }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    const lastBudget = budgetEvents(store).at(-1)!;
+    expect(lastBudget.usedTokens).toBe(156);
+    expect(store.current.budget?.usedTokens).toBe(156);
+    expect(runStoppedEvent(store)?.budget).toEqual({ limit: 50, used: 156, estimated: false });
+    expect(result.value.budget).toEqual({ limit: 50, usedTokens: 156, estimated: false });
+  });
+
+  it("基础设施错误优先于预算耗尽", async () => {
+    const store = new FakeStore();
+    const worker = new FakeWorker(() => patchWithUsage({ inputTokens: 100, outputTokens: 20 }));
+    const { verifiers } = chain(pass("mec"), pass("scope"), () => ({
+      ok: false,
+      error: { code: "check_unavailable", message: "模型超时" },
+    }));
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, worker, verifiers, config: budgetConfig(50) }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("needs_human");
+    expect(result.value.stopReason).toBe("infrastructure_error");
+
+    const finished = taskFinishedEvents(store)[0]!;
+    expect(finished).toMatchObject({
+      status: "needs_human",
+      taskStopReason: "infrastructure_error",
+    });
+
+    const stopped = runStoppedEvent(store)!;
+    expect(stopped.stopReason).toBe("infrastructure_error");
+    expect(stopped.budget).toEqual({ limit: 50, used: 120, estimated: false });
+    expect(store.current.stopReason).toBe("infrastructure_error");
+  });
+
+  it("执行方 blocked 且已超限时按 budget_exhausted 停机", async () => {
+    const store = new FakeStore();
+    const worker = new FakeWorker(() => ({
+      kind: "blocked",
+      reason: "需要人确认接口契约",
+      usage: { inputTokens: 100, outputTokens: 20 },
+    }));
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, worker, config: budgetConfig(50) }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("needs_human");
+    expect(result.value.stopReason).toBe("budget_exhausted");
+    expect(result.value.counts.needsHuman).toBe(1);
+
+    const finished = taskFinishedEvents(store)[0]!;
+    expect(finished).toMatchObject({
+      status: "needs_human",
+      taskStopReason: "budget_exhausted",
+    });
+    expect(runStoppedEvent(store)?.stopReason).toBe("budget_exhausted");
+  });
+
+  it("未配置预算时照常记账，停机原因仍为 queue_empty 且结束事件带无上限快照", async () => {
+    const store = new FakeStore();
+    const worker = new FakeWorker(() => patchWithUsage({ inputTokens: 100, outputTokens: 20 }));
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, worker, config: { ...config(), budgetTokens: null } }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("succeeded");
+    expect(result.value.stopReason).toBe("queue_empty");
+    expect(result.value.budget).toEqual({ limit: null, usedTokens: 120, estimated: false });
+
+    const stopped = runStoppedEvent(store)!;
+    expect(stopped.stopReason).toBe("queue_empty");
+    expect(stopped.budget).toEqual({ limit: null, used: 120, estimated: false });
+    expect(store.current.stopReason).toBe("queue_empty");
+  });
+});
