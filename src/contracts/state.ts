@@ -30,6 +30,7 @@ export interface TaskState {
   lastErrorSignature: string | null;
   acceptedPatchIds: PatchId[];
   taskStopReason: TaskStopReason | null;
+  feedback: string[];
 }
 
 export interface RunState {
@@ -47,6 +48,7 @@ export interface RunState {
   budget?: BudgetState;
   startedAt: IsoTimestamp;
   finishedAt: IsoTimestamp | null;
+  lastSeq: number;
 }
 
 export interface StateStore {

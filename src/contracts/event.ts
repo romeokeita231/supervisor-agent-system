@@ -28,6 +28,13 @@ export interface RunStartedEvent extends EventBase {
   taskCount: number;
 }
 
+export interface RunResumedEvent extends EventBase {
+  kind: "run.resumed";
+  taskId: TaskId | null;
+  attemptNo: number;
+  skippedTasks: number;
+}
+
 export interface TaskStartedEvent extends EventBase {
   kind: "task.started";
   taskId: TaskId;
@@ -88,6 +95,7 @@ export interface BudgetEvent extends EventBase {
 
 export type Event =
   | RunStartedEvent
+  | RunResumedEvent
   | TaskStartedEvent
   | VerdictEvent
   | TaskFinishedEvent
