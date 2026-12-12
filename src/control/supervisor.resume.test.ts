@@ -609,6 +609,51 @@ describe("supervisor 恢复: 接续运行", () => {
     expect(store.current.budget).toEqual({ limit: 50, usedTokens: 60, estimated: false });
   });
 
+  it("快照 budget.limit 为 null 时按快照恢复为无上限，不被 --budget-tokens 改写", async () => {
+    const store = new ResumeStore(
+      snapshot({ budget: { limit: null, usedTokens: 40, estimated: false } }),
+    );
+    const workspace = new ResumeWorkspace();
+    const worker = new ResumeWorker(() =>
+      patchResponse(TASK_A, { inputTokens: 30, outputTokens: 10 }),
+    );
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, workspace, worker, config: { ...config(), budgetTokens: 10 } }),
+      resumeInput(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(workspace.acceptCalls).toBe(1);
+    expect(taskFinishedEvents(store)[0]).toMatchObject({
+      status: "succeeded",
+      taskStopReason: null,
+    });
+    expect(result.value.status).toBe("succeeded");
+    expect(result.value.budget).toEqual({ limit: null, usedTokens: 80, estimated: false });
+    expect(store.current.budget).toEqual({ limit: null, usedTokens: 80, estimated: false });
+  });
+
+  it("快照没有 budget 时按配置上限恢复", async () => {
+    const store = new ResumeStore(snapshot());
+    const workspace = new ResumeWorkspace();
+    const worker = new ResumeWorker(() =>
+      patchResponse(TASK_A, { inputTokens: 8, outputTokens: 4 }),
+    );
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, workspace, worker, config: { ...config(), budgetTokens: 10 } }),
+      resumeInput(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(workspace.acceptCalls).toBe(1);
+    expect(result.value.stopReason).toBe("budget_exhausted");
+    expect(result.value.budget).toEqual({ limit: 10, usedTokens: 12, estimated: false });
+  });
+
   it("事件序号从 lastSeq 接续并单调递增", async () => {
     const store = new ResumeStore(snapshot({ lastSeq: 10 }));
 
@@ -723,8 +768,17 @@ describe("supervisor 恢复: 基础设施错误", () => {
     expect(store.events.filter((event) => event.kind === "verdict.recorded")).toHaveLength(2);
   });
 
-  it("任务结束落盘失败 → needs_human + infrastructure_error", async () => {
+  it("接受补丁后立即落盘失败 → needs_human + infrastructure_error", async () => {
     const store = new ResumeStore(snapshot(), { failWritesAt: [6] });
+
+    const result = await runSupervisor(deps({ stateStore: store }), resumeInput());
+
+    expectInfrastructureStop(store, result);
+    expect(taskFinishedEvents(store)[0]!.acceptedPatchIds).toEqual([patchIdFor(TASK_A)]);
+  });
+
+  it("任务结束落盘失败 → needs_human + infrastructure_error", async () => {
+    const store = new ResumeStore(snapshot(), { failWritesAt: [7] });
 
     const result = await runSupervisor(deps({ stateStore: store }), resumeInput());
 

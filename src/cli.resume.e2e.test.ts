@@ -105,6 +105,8 @@ interface LoggedEvent {
 interface SnapshotTask {
   status?: string;
   attemptCount?: number;
+  consecutiveSameErrorCount?: number;
+  lastErrorSignature?: string | null;
 }
 
 interface Snapshot {
@@ -472,6 +474,14 @@ describe("cli resume: 杀进程续跑", () => {
       const runId = await waitRunStarted(root, () => processExtra(first));
       await waitWorkerBudgetPersisted(root, "broken-a.ts", 1, () => processExtra(first));
       await killAndSettle(root, first, "第一次杀进程");
+
+      const crashed = (await readSnapshot(root))?.tasks?.["broken-a.ts"];
+      expect(crashed).toMatchObject({
+        status: "running",
+        attemptCount: 1,
+        consecutiveSameErrorCount: 0,
+        lastErrorSignature: null,
+      });
 
       const second = spawnSupervisor({ repo: root, planPath, intentBaseUrl, resumeRunId: runId });
       await waitWorkerBudgetPersisted(root, "broken-b.ts", 1, () => processExtra(second));

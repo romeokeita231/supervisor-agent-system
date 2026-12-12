@@ -606,6 +606,25 @@ describe("cli run: 恢复拒绝", () => {
     },
     120_000,
   );
+
+  it(
+    "快照损坏（非法 JSON）时 --resume <id> 退出码 2、给出可读原因且不产生事件",
+    async () => {
+      const repo = await createBudgetRepo();
+      const planPath = await writePlanWithUsage({ inputTokens: 1, outputTokens: 1 });
+      const snapshotDir = join(repo, ".supervisor", "runs", "run-broken");
+      await mkdir(snapshotDir, { recursive: true });
+      await writeFile(join(snapshotDir, "state.json"), "{ not json", "utf8");
+
+      const code = await runBudgetCli(repo, planPath, ["--resume", "run-broken"]);
+
+      expect(code).toBe(2);
+      expect(stderr).toContain("恢复失败 [state_store_failed]");
+      expect(stderr).toContain("快照 JSON 不可解析");
+      expect(await readEventLog(repo)).toBeNull();
+    },
+    120_000,
+  );
 });
 
 describe("cli run: 恢复摘要", () => {

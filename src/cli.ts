@@ -142,16 +142,6 @@ export interface RunOptions extends CliOptions {
 
 export type RunOptionsError = { code: "invalid_arguments"; message: string };
 
-const PARAMETER_NAMES = [
-  "repo",
-  "base-ref",
-  "command",
-  "worker",
-  "plan",
-  "budget-tokens",
-  "resume",
-];
-
 function invalidArguments(message: string): Result<never, RunOptionsError> {
   return { ok: false, error: { code: "invalid_arguments", message } };
 }
@@ -182,9 +172,6 @@ function resolveRunOptions(
   let resume: { runId: string | null } | null = null;
 
   const assign = (name: string, value: string | undefined): Result<void, RunOptionsError> => {
-    if (!PARAMETER_NAMES.includes(name)) {
-      return invalidArguments(`未知参数: --${name}`);
-    }
     if (name === "resume") {
       if (value === undefined) {
         resume = { runId: null };
