@@ -29,9 +29,12 @@ const CHARS_PER_TOKEN = 4;
 
 const estimateFromChars = (chars: number): number => Math.ceil(chars / CHARS_PER_TOKEN);
 
-export function createBudgetLedger(limit: number | null): BudgetLedger {
-  let usedTokens = 0;
-  let estimated = false;
+export function createBudgetLedger(
+  limit: number | null,
+  initial?: { usedTokens: number; estimated: boolean },
+): BudgetLedger {
+  let usedTokens = initial?.usedTokens ?? 0;
+  let estimated = initial?.estimated ?? false;
 
   const isExhausted = (): boolean => limit !== null && usedTokens >= limit;
 
