@@ -270,6 +270,7 @@ function placeholderState(runId: string, options: CliOptions): RunState {
     stopReason: null,
     startedAt: new Date().toISOString(),
     finishedAt: null,
+    lastSeq: 0,
   };
 }
 

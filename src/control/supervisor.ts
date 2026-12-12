@@ -308,6 +308,7 @@ export async function runSupervisor(
       lastErrorSignature: null,
       acceptedPatchIds: [],
       taskStopReason: null,
+      feedback: [],
     };
   }
 
@@ -328,6 +329,7 @@ export async function runSupervisor(
     budget: ledger.snapshot(),
     startedAt,
     finishedAt: null,
+    lastSeq: 0,
   };
 
   const initialWrite = await deps.stateStore.write(state);

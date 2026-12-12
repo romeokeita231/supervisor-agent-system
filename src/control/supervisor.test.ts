@@ -58,6 +58,7 @@ function emptyState(): RunState {
     stopReason: null,
     startedAt: "2026-01-01T00:00:00.000Z",
     finishedAt: null,
+    lastSeq: 0,
   };
 }
 
