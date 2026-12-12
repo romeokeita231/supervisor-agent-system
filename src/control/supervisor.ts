@@ -636,7 +636,8 @@ export async function runSupervisor(
 
       if (decision.kind === "infra") {
         infrastructureError = decision.message;
-        await emitChain(checked, decision, plan, attemptNo, patch);
+        // 已判定基础设施错误，判定事件落盘失败不改变停机归属。
+        void (await emitChain(checked, decision, plan, attemptNo, patch));
         task.status = "needs_human";
         task.taskStopReason = "infrastructure_error";
         break;

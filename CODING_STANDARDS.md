@@ -6,6 +6,7 @@ Rules the review agent enforces that no linter can decide for you. Deterministic
 
 - **Default-config coverage.** Every routing or stop branch must have a test that reaches it with the shipped configuration (`maxAttemptsPerTask: 3`, `maxConsecutiveSameError: 2`). A branch reachable only by overriding config in the test is a dead path; report it.
 - **Isolation claims on a clean target.** Tests asserting "the target repo stays clean" must use a repository with no pre-existing ignore rules for `.supervisor/`. A fixture that ignores the artifact directory hides pollution.
+- **Real adapter for adapter behaviour.** When the behaviour under test is the adapter's own (atomic write, load validation, permission and rename semantics), test the real adapter. A fake stands in for the port to test the caller's orchestration; it does not answer what the real adapter does with the same input.
 
 ## Boundaries
 

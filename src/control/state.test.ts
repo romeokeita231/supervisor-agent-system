@@ -168,6 +168,28 @@ function snapshotPathOf(runsRoot: string, runId: string): string {
   return join(runsRoot, runId, "state.json");
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function keyPaths(value: unknown, prefix: string[] = []): string[][] {
+  if (!isPlainObject(value)) return [];
+  return Object.entries(value).flatMap(([key, child]) => {
+    const path = [...prefix, key];
+    return [path, ...keyPaths(child, path)];
+  });
+}
+
+function deleteAt(target: Record<string, unknown>, path: string[]): void {
+  const parent = path
+    .slice(0, -1)
+    .reduce<Record<string, unknown>>(
+      (cursor, key) => cursor[key] as Record<string, unknown>,
+      target,
+    );
+  delete parent[path.at(-1)!];
+}
+
 describe("file state store: 快照读写", () => {
   it("write 后 read 与写入内容深度相等，含 lastSeq 与 feedback", async () => {
     const dir = await tempDir();
@@ -523,6 +545,36 @@ describe("file state store: 加载校验", () => {
     if (read.ok) return;
     expect(read.error.code).toBe("read_failed");
     expect(read.error.message).toContain("feedback");
+  });
+
+  it("全字段夹具中任一字段缺失都返回 read_failed", async () => {
+    const dir = await tempDir();
+    const runsRoot = join(dir, "runs");
+    const store = createFileStateStore({
+      runsRoot,
+      eventLogPath: join(dir, "events.jsonl"),
+      runId: "run-1",
+    });
+    const snapshotPath = snapshotPathOf(runsRoot, "run-1");
+    await mkdir(join(runsRoot, "run-1"), { recursive: true });
+
+    const paths = keyPaths(initialState());
+    expect(paths.length).toBeGreaterThan(20);
+
+    const tolerated: string[] = [];
+    for (const path of paths) {
+      const broken = initialState() as unknown as Record<string, unknown>;
+      deleteAt(broken, path);
+      await writeFile(snapshotPath, JSON.stringify(broken), "utf8");
+
+      const read = await store.read();
+      if (read.ok) {
+        tolerated.push(path.join("."));
+        continue;
+      }
+      expect(read.error.code).toBe("read_failed");
+    }
+    expect(tolerated).toEqual([]);
   });
 });
 
