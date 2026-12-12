@@ -1,14 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { CommandSpec } from "./contracts/diagnostic";
 import type { Autonomy } from "./contracts/ids";
 import type { CommandRunner, WorkerPort } from "./contracts/ports";
 import type { Result } from "./contracts/result";
-import type { RunState } from "./contracts/state";
 import { SCOPE_POLICIES } from "./control/guard";
-import { createMemoryStateStore } from "./control/state";
+import { createFileStateStore } from "./control/state";
 import { runSupervisor } from "./control/supervisor";
 import { createVerifierIntent, INTENT_ENV, missingIntentEnvKeys } from "./control/verifier-intent";
 import { createVerifierMech, type Verifier } from "./control/verifier-mech";
@@ -138,6 +137,7 @@ export interface RunOptions extends CliOptions {
   worker: string | undefined;
   planPath: string | undefined;
   budgetTokens: number | null;
+  resume: { runId: string | null } | null;
 }
 
 export type RunOptionsError = { code: "invalid_arguments"; message: string };
@@ -169,37 +169,44 @@ function resolveRunOptions(
   let worker: string | undefined;
   let planPath: string | undefined;
   let budgetTokens: number | null = null;
+  let resume: { runId: string | null } | null = null;
 
   const assign = (name: string, value: string | undefined): Result<void, RunOptionsError> => {
-    if (name === "budget-tokens") {
-      const parsed = parseBudgetTokens(value);
-      if (!parsed.ok) return parsed;
-      budgetTokens = parsed.value;
-      return { ok: true, value: undefined };
-    }
-    if (value === undefined) {
-      return invalidArguments(`缺少参数值: --${name}`);
-    }
     switch (name) {
+      case "resume":
+        if (value === undefined) {
+          resume = { runId: null };
+          return { ok: true, value: undefined };
+        }
+        if (value.trim() === "") {
+          return invalidArguments("--resume 的运行标识不能为空");
+        }
+        resume = { runId: value };
+        return { ok: true, value: undefined };
+      case "budget-tokens": {
+        const parsed = parseBudgetTokens(value);
+        if (!parsed.ok) return parsed;
+        budgetTokens = parsed.value;
+        return { ok: true, value: undefined };
+      }
       case "repo":
-        repoRoot = value;
-        break;
       case "base-ref":
-        baseRef = value;
-        break;
       case "command":
-        commandLine = value;
-        break;
       case "worker":
-        worker = value;
-        break;
-      case "plan":
-        planPath = value;
-        break;
+      case "plan": {
+        if (value === undefined) {
+          return invalidArguments(`缺少参数值: --${name}`);
+        }
+        if (name === "repo") repoRoot = value;
+        else if (name === "base-ref") baseRef = value;
+        else if (name === "command") commandLine = value;
+        else if (name === "worker") worker = value;
+        else planPath = value;
+        return { ok: true, value: undefined };
+      }
       default:
         return invalidArguments(`未知参数: --${name}`);
     }
-    return { ok: true, value: undefined };
   };
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -211,11 +218,13 @@ function resolveRunOptions(
       continue;
     }
     if (arg.startsWith("--")) {
-      const value = argv.at(index + 1);
-      if (value !== undefined) {
+      const name = arg.slice(2);
+      const next = argv.at(index + 1);
+      const takesValue = name !== "resume" || (next !== undefined && !next.startsWith("-"));
+      if (takesValue && next !== undefined) {
         index += 1;
       }
-      const assigned = assign(arg.slice(2), value);
+      const assigned = assign(name, takesValue ? next : undefined);
       if (!assigned.ok) return assigned;
       continue;
     }
@@ -251,26 +260,24 @@ function resolveRunOptions(
       worker,
       planPath,
       budgetTokens,
+      resume,
     },
   };
 }
 
-function placeholderState(runId: string, options: CliOptions): RunState {
-  return {
-    runId,
-    status: "running",
-    autonomy: options.autonomy,
-    repoRoot: options.repoRoot,
-    command: options.command,
-    baseline: { diagnostics: [], errorCodes: [] },
-    taskOrder: [],
-    tasks: {},
-    currentTaskId: null,
-    totalAttempts: 0,
-    stopReason: null,
-    startedAt: new Date().toISOString(),
-    finishedAt: null,
-  };
+async function latestRunId(runsRoot: string): Promise<string | null> {
+  const entries = await readdir(runsRoot, { withFileTypes: true }).catch(() => []);
+
+  let latest: { runId: string; mtimeMs: number } | null = null;
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const info = await stat(join(runsRoot, entry.name, "state.json")).catch(() => null);
+    if (info === null || !info.isFile()) continue;
+    if (latest === null || info.mtimeMs > latest.mtimeMs) {
+      latest = { runId: entry.name, mtimeMs: info.mtimeMs };
+    }
+  }
+  return latest === null ? null : latest.runId;
 }
 
 export interface RunOverrides {
@@ -350,10 +357,30 @@ export async function runCommand(argv: string[], overrides: RunOverrides = {}): 
     return 2;
   }
 
-  const runId = randomUUID();
+  const runsRoot = join(options.repoRoot, ".supervisor", "runs");
+  const resumeOption = options.resume;
+  let runId: string;
+  let resuming = false;
+
+  if (resumeOption === null) {
+    runId = randomUUID();
+  } else {
+    const requested = resumeOption.runId ?? (await latestRunId(runsRoot));
+    if (requested === null) {
+      process.stderr.write(`无法恢复: ${runsRoot} 下没有可恢复的运行快照\n`);
+      return 2;
+    }
+    runId = requested;
+    resuming = true;
+  }
+
   const outcome = await runSupervisor(
     {
-      stateStore: createMemoryStateStore(placeholderState(runId, options), options.eventLogPath),
+      stateStore: createFileStateStore({
+        runsRoot,
+        eventLogPath: options.eventLogPath,
+        runId,
+      }),
       workspace: createGitWorkspace(),
       worker,
       runner,
@@ -366,17 +393,22 @@ export async function runCommand(argv: string[], overrides: RunOverrides = {}): 
         budgetTokens: options.budgetTokens,
       },
     },
-    { runId, repoRoot: options.repoRoot, baseRef: options.baseRef },
+    { runId, repoRoot: options.repoRoot, baseRef: options.baseRef, resume: resuming },
   );
 
   if (!outcome.ok) {
     process.stderr.write(
-      `supervisor 失败 [${outcome.error.code}]: ${outcome.error.message}\n`,
+      `${resuming ? "恢复失败" : "supervisor 失败"} [${outcome.error.code}]: ${outcome.error.message}\n`,
     );
     return 2;
   }
 
-  const { status, stopReason, counts, artifact, budget } = outcome.value;
+  const { status, stopReason, counts, artifact, budget, resumed } = outcome.value;
+  if (resumed !== null) {
+    process.stdout.write(
+      `恢复摘要: 接续任务 ${resumed.taskId ?? "无"}，尝试序号 ${resumed.attemptNo}，跳过任务数 ${resumed.skippedTasks}\n`,
+    );
+  }
   process.stdout.write(`run ${runId}: ${status} (${stopReason})\n`);
   process.stdout.write(
     `任务统计: succeeded=${counts.succeeded} failed=${counts.failed} needsHuman=${counts.needsHuman} pending=${counts.pending}\n`,

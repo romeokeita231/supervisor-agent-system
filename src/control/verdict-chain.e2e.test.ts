@@ -115,8 +115,10 @@ function emptyState(): RunState {
     currentTaskId: null,
     totalAttempts: 0,
     stopReason: null,
+    budget: { limit: null, usedTokens: 0, estimated: false },
     startedAt: "2026-01-01T00:00:00.000Z",
     finishedAt: null,
+    lastSeq: 0,
   };
 }
 
@@ -280,7 +282,7 @@ function deps(overrides: Partial<SupervisorDeps> = {}): SupervisorDeps {
 }
 
 function input() {
-  return { runId: RUN_ID, repoRoot, baseRef: "HEAD" };
+  return { runId: RUN_ID, repoRoot, baseRef: "HEAD", resume: false };
 }
 
 type VerdictEvent = Extract<Event, { kind: "verdict.recorded" }>;

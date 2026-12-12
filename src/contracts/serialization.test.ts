@@ -3,6 +3,7 @@ import type { Diagnostic } from "./diagnostic";
 import type {
   BudgetEvent,
   Event,
+  RunResumedEvent,
   RunStartedEvent,
   RunStoppedEvent,
   TaskFinishedEvent,
@@ -147,6 +148,7 @@ const taskState: TaskState = {
   lastErrorSignature: "target_diagnostic_remaining|src/a.ts:TS2322",
   acceptedPatchIds: [],
   taskStopReason: "max_attempts",
+  feedback: ["修复 src/a.ts 中剩余的 TS2322"],
 };
 
 const suspiciousUnresolvedTaskState: TaskState = {
@@ -173,8 +175,10 @@ const runState: RunState = {
   currentTaskId: null,
   totalAttempts: 1,
   stopReason: "queue_empty",
+  budget: { limit: null, usedTokens: 0, estimated: false },
   startedAt: at,
   finishedAt: at,
+  lastSeq: 7,
 };
 
 const runStarted: RunStartedEvent = {
@@ -186,6 +190,16 @@ const runStarted: RunStartedEvent = {
   repoRoot: "/repo",
   command: { command: "npx", args: ["tsc", "--noEmit"], cwd: "/repo" },
   taskCount: 1,
+};
+
+const runResumed: RunResumedEvent = {
+  seq: 2,
+  runId: "run-1",
+  at,
+  kind: "run.resumed",
+  taskId: "src/a.ts",
+  attemptNo: 2,
+  skippedTasks: 1,
 };
 
 const taskStarted: TaskStartedEvent = {
@@ -315,6 +329,7 @@ const runStoppedWithUnlimitedBudget: RunStoppedEvent = {
 
 const events: Event[] = [
   runStarted,
+  runResumed,
   taskStarted,
   verdictRecorded,
   taskFinished,

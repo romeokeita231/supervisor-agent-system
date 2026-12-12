@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -408,6 +408,327 @@ describe("cli run: 估算用量告警", () => {
         .split(/\r?\n/)
         .filter((line) => line.includes("估算"));
       expect(warningLines).toHaveLength(1);
+    },
+    120_000,
+  );
+});
+
+async function writePlan(responses: unknown[]): Promise<string> {
+  const dir = await tempDir("supervisor-cli-plan-");
+  const path = join(dir, "plan.json");
+  await writeFile(path, JSON.stringify({ responses }), "utf8");
+  return path;
+}
+
+function baseSnapshot(repoRoot: string, runId: string) {
+  return {
+    runId,
+    status: "running",
+    autonomy: "L3",
+    repoRoot,
+    command: {
+      command: process.execPath,
+      args: [tscBin, "--noEmit"],
+      cwd: repoRoot,
+      timeoutMs: 120_000,
+    },
+    baseline: { diagnostics: [], errorCodes: [] },
+    taskOrder: [] as string[],
+    tasks: {} as Record<string, unknown>,
+    currentTaskId: null as string | null,
+    totalAttempts: 0,
+    stopReason: null as string | null,
+    budget: { limit: null as number | null, usedTokens: 0, estimated: false },
+    startedAt: new Date().toISOString(),
+    finishedAt: null as string | null,
+    lastSeq: 0,
+  };
+}
+
+function stubIntentEnv(): void {
+  vi.stubEnv("SUPERVISOR_INTENT_BASE_URL", "https://intent.example.com/v1");
+  vi.stubEnv("SUPERVISOR_INTENT_API_KEY", "intent-key");
+  vi.stubEnv("SUPERVISOR_INTENT_MODEL", "intent-model");
+}
+
+describe("cli run: 恢复参数解析", () => {
+  beforeEach(stubIntentEnv);
+
+  afterEach(cleanupTemps);
+
+  it("--resume=<id> 与 --resume <id> 都按运行标识进入恢复路径", async () => {
+    const repo = await tempDir("supervisor-cli-resume-parse-");
+    const planPath = await writePlanWithUsage({ inputTokens: 1, outputTokens: 1 });
+
+    for (const resumeArgs of [["--resume=missing-run"], ["--resume", "missing-run"]]) {
+      stderr = "";
+      const code = await runBudgetCli(repo, planPath, resumeArgs);
+
+      expect(code).toBe(2);
+      expect(stderr).toContain("恢复失败");
+      expect(stderr).not.toContain("参数错误");
+    }
+  });
+
+  it("--resume= 空值按参数错误拒绝且不产生事件", async () => {
+    const repo = await tempDir("supervisor-cli-resume-empty-");
+    const planPath = await writePlanWithUsage({ inputTokens: 1, outputTokens: 1 });
+
+    const code = await runBudgetCli(repo, planPath, ["--resume="]);
+
+    expect(code).toBe(2);
+    expect(stderr).toContain("--resume 的运行标识不能为空");
+    expect(await readEventLog(repo)).toBeNull();
+  });
+
+  it("未知 --resume-x 仍报未知参数", async () => {
+    const repo = await tempDir("supervisor-cli-resume-unknown-");
+    const planPath = await writePlanWithUsage({ inputTokens: 1, outputTokens: 1 });
+
+    for (const unknownArgs of [["--resume-x=1"], ["--resume-x", "1"]]) {
+      stderr = "";
+      const code = await runBudgetCli(repo, planPath, unknownArgs);
+
+      expect(code).toBe(2);
+      expect(stderr).toContain("未知参数: --resume-x");
+    }
+  });
+
+  it("单独出现的未知参数报未知参数而不是缺少参数值", async () => {
+    stderr = "";
+    const code = await main(["run", "--bogus"]);
+
+    expect(code).toBe(2);
+    expect(stderr).toContain("未知参数: --bogus");
+    expect(stderr).not.toContain("缺少参数值");
+  });
+
+  it("裸 --resume 不吞掉后续参数，无可恢复快照时退出码 2", async () => {
+    const repo = await tempDir("supervisor-cli-resume-bare-");
+    const planPath = await writePlanWithUsage({ inputTokens: 1, outputTokens: 1 });
+
+    const code = await runBudgetCli(repo, planPath, ["--resume", "--budget-tokens", "5"]);
+
+    expect(code).toBe(2);
+    expect(stderr).toContain("没有可恢复的运行快照");
+    expect(stderr).not.toContain("参数错误");
+    expect(await readEventLog(repo)).toBeNull();
+  });
+});
+
+describe("cli run: 裸 --resume 取最近一轮", () => {
+  beforeEach(stubIntentEnv);
+
+  afterEach(cleanupTemps);
+
+  it(
+    "按 state.json 修改时间选中最新一轮，切换修改时间后选择随之改变",
+    async () => {
+      const repo = await createBudgetRepo();
+      const planPath = await writePlanWithUsage({ inputTokens: 1, outputTokens: 1 });
+      const runsRoot = join(repo, ".supervisor", "runs");
+      const olderPath = join(runsRoot, "run-older", "state.json");
+      const newerPath = join(runsRoot, "run-newer", "state.json");
+      await mkdir(join(runsRoot, "run-older"), { recursive: true });
+      await mkdir(join(runsRoot, "run-newer"), { recursive: true });
+      await writeFile(
+        olderPath,
+        JSON.stringify({
+          ...baseSnapshot(repo, "run-older"),
+          status: "failed",
+          stopReason: "queue_empty",
+          finishedAt: new Date().toISOString(),
+        }),
+        "utf8",
+      );
+      await writeFile(
+        newerPath,
+        JSON.stringify({
+          ...baseSnapshot(repo, "run-newer"),
+          status: "succeeded",
+          stopReason: "queue_empty",
+          finishedAt: new Date().toISOString(),
+        }),
+        "utf8",
+      );
+
+      const base = Date.now() - 120_000;
+      await utimes(olderPath, new Date(base), new Date(base));
+      await utimes(newerPath, new Date(base + 60_000), new Date(base + 60_000));
+
+      stderr = "";
+      expect(await runBudgetCli(repo, planPath, ["--resume"])).toBe(2);
+      expect(stderr).toContain("status=succeeded");
+
+      await utimes(olderPath, new Date(base + 180_000), new Date(base + 180_000));
+
+      stderr = "";
+      expect(await runBudgetCli(repo, planPath, ["--resume"])).toBe(2);
+      expect(stderr).toContain("status=failed");
+    },
+    120_000,
+  );
+});
+
+describe("cli run: 恢复拒绝", () => {
+  beforeEach(stubIntentEnv);
+
+  afterEach(cleanupTemps);
+
+  it(
+    "运行已终结时 --resume 退出码 2 且事件文件不增长",
+    async () => {
+      const repo = await createBudgetRepo();
+      const planPath = await writePlanWithUsage({ inputTokens: 100, outputTokens: 20 });
+
+      expect(await runBudgetCli(repo, planPath)).toBe(0);
+
+      const runsRoot = join(repo, ".supervisor", "runs");
+      const runIds = await readdir(runsRoot);
+      expect(runIds).toHaveLength(1);
+      const runId = runIds[0]!;
+      const eventLogPath = join(repo, ".supervisor", "events.jsonl");
+      const sizeBefore = (await readFile(eventLogPath)).length;
+
+      stderr = "";
+      const code = await runBudgetCli(repo, planPath, ["--resume", runId]);
+
+      expect(code).toBe(2);
+      expect(stderr).toContain("快照已终结");
+      expect((await readFile(eventLogPath)).length).toBe(sizeBefore);
+    },
+    120_000,
+  );
+
+  it(
+    "快照缺失时 --resume <id> 退出码 2 并给出可读原因",
+    async () => {
+      const repo = await createBudgetRepo();
+      const planPath = await writePlanWithUsage({ inputTokens: 1, outputTokens: 1 });
+
+      const code = await runBudgetCli(repo, planPath, ["--resume", "does-not-exist"]);
+
+      expect(code).toBe(2);
+      expect(stderr).toContain("恢复失败 [state_store_failed]");
+      expect(stderr).toContain("读取快照失败");
+      expect(await readEventLog(repo)).toBeNull();
+    },
+    120_000,
+  );
+
+  it(
+    "快照损坏（非法 JSON）时 --resume <id> 退出码 2、给出可读原因且不产生事件",
+    async () => {
+      const repo = await createBudgetRepo();
+      const planPath = await writePlanWithUsage({ inputTokens: 1, outputTokens: 1 });
+      const snapshotDir = join(repo, ".supervisor", "runs", "run-broken");
+      await mkdir(snapshotDir, { recursive: true });
+      await writeFile(join(snapshotDir, "state.json"), "{ not json", "utf8");
+
+      const code = await runBudgetCli(repo, planPath, ["--resume", "run-broken"]);
+
+      expect(code).toBe(2);
+      expect(stderr).toContain("恢复失败 [state_store_failed]");
+      expect(stderr).toContain("快照 JSON 不可解析");
+      expect(await readEventLog(repo)).toBeNull();
+    },
+    120_000,
+  );
+});
+
+describe("cli run: 恢复摘要", () => {
+  beforeEach(stubIntentEnv);
+
+  afterEach(cleanupTemps);
+
+  it(
+    "手工快照恢复：stdout 含接续任务/尝试序号/跳过任务数，流水只有一条 run.resumed",
+    async () => {
+      const repo = await createBudgetRepo();
+      const runId = "run-resume-summary";
+      const snapshotDir = join(repo, ".supervisor", "runs", runId);
+      await mkdir(snapshotDir, { recursive: true });
+      const targetDiagnostic = {
+        file: "broken.ts",
+        line: 1,
+        column: 14,
+        code: "TS2322",
+        message: "Type 'string' is not assignable to type 'number'.",
+      };
+      await writeFile(
+        join(snapshotDir, "state.json"),
+        JSON.stringify({
+          ...baseSnapshot(repo, runId),
+          baseline: { diagnostics: [targetDiagnostic], errorCodes: ["TS2322"] },
+          taskOrder: ["clean.ts", "broken.ts"],
+          tasks: {
+            "clean.ts": {
+              id: "clean.ts",
+              plan: { taskId: "clean.ts", files: ["clean.ts"], targetDiagnostics: [] },
+              status: "succeeded",
+              attemptCount: 1,
+              consecutiveSameErrorCount: 0,
+              lastErrorSignature: null,
+              acceptedPatchIds: [],
+              taskStopReason: null,
+              feedback: [],
+            },
+            "broken.ts": {
+              id: "broken.ts",
+              plan: {
+                taskId: "broken.ts",
+                files: ["broken.ts"],
+                targetDiagnostics: [targetDiagnostic],
+              },
+              status: "pending",
+              attemptCount: 1,
+              consecutiveSameErrorCount: 0,
+              lastErrorSignature: null,
+              acceptedPatchIds: [],
+              taskStopReason: null,
+              feedback: [],
+            },
+          },
+          totalAttempts: 1,
+          lastSeq: 7,
+        }),
+        "utf8",
+      );
+
+      const planPath = await writePlan([
+        {
+          taskId: "broken.ts",
+          attemptNo: 2,
+          response: { kind: "patch", diff: FIX_DIFF, changedFiles: ["broken.ts"] },
+        },
+      ]);
+
+      const code = await runBudgetCli(repo, planPath, ["--resume", runId]);
+
+      expect(code).toBe(0);
+      expect(stdout).toContain("恢复摘要");
+      expect(stdout).toContain("接续任务 broken.ts");
+      expect(stdout).toContain("尝试序号 2");
+      expect(stdout).toContain("跳过任务数 1");
+
+      const events = (await readEventLog(repo))!
+        .trimEnd()
+        .split(/\r?\n/)
+        .map(
+          (line) =>
+            JSON.parse(line) as {
+              kind: string;
+              taskId?: string | null;
+              attemptNo?: number;
+              skippedTasks?: number;
+            },
+        );
+      const resumedEvents = events.filter((event) => event.kind === "run.resumed");
+      expect(resumedEvents).toHaveLength(1);
+      expect(resumedEvents[0]!.taskId).toBe("broken.ts");
+      expect(resumedEvents[0]!.attemptNo).toBe(2);
+      expect(resumedEvents[0]!.skippedTasks).toBe(1);
+      expect(events.filter((event) => event.kind === "run.started")).toHaveLength(0);
     },
     120_000,
   );

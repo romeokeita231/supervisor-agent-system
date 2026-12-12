@@ -56,8 +56,10 @@ function emptyState(): RunState {
     currentTaskId: null,
     totalAttempts: 0,
     stopReason: null,
+    budget: { limit: null, usedTokens: 0, estimated: false },
     startedAt: "2026-01-01T00:00:00.000Z",
     finishedAt: null,
+    lastSeq: 0,
   };
 }
 
@@ -324,7 +326,7 @@ function deps(overrides: Partial<SupervisorDeps> = {}): SupervisorDeps {
 }
 
 function input() {
-  return { runId: RUN_ID, repoRoot, baseRef: "HEAD" };
+  return { runId: RUN_ID, repoRoot, baseRef: "HEAD", resume: false };
 }
 
 const EXPECTED_PATCH_ID = `sha256:${createHash("sha256").update(diffFor("export const a: number = 1;")).digest("hex")}`;
@@ -338,7 +340,7 @@ function verdictEvents(store: { events: Event[] }): VerdictEvent[] {
   return store.events.filter((event): event is VerdictEvent => event.kind === "verdict.recorded");
 }
 
-function taskStartedEvents(store: FakeStore): TaskStartedEvent[] {
+function taskStartedEvents(store: { events: Event[] }): TaskStartedEvent[] {
   return store.events.filter((event): event is TaskStartedEvent => event.kind === "task.started");
 }
 
@@ -348,7 +350,7 @@ function taskFinishedEvents(store: { events: Event[] }): TaskFinishedEvent[] {
   );
 }
 
-function runStoppedEvent(store: FakeStore): RunStoppedEvent | undefined {
+function runStoppedEvent(store: { events: Event[] }): RunStoppedEvent | undefined {
   return store.events.find((event): event is RunStoppedEvent => event.kind === "run.stopped");
 }
 
@@ -1445,6 +1447,15 @@ describe("supervisor: 基础设施错误", () => {
     expectInfrastructureStop(store, result);
   });
 
+  it("验收后立即落盘失败 → needs_human/infrastructure_error，已验收补丁保留", async () => {
+    const store = new FakeStore([6]);
+
+    const result = await runSupervisor(deps({ stateStore: store }), input());
+
+    expectInfrastructureStop(store, result);
+    expect(taskFinishedEvents(store)[0]!.acceptedPatchIds).toEqual([EXPECTED_PATCH_ID]);
+  });
+
   it("已因基础设施错误停机时落盘失败不覆盖停机原因", async () => {
     const store = new FailingEventStore((event) => event.kind === "task.started", [2]);
 
@@ -1481,6 +1492,99 @@ describe("supervisor: 基础设施错误", () => {
     expect(result.value.status).toBe("succeeded");
     expect(result.value.artifact).toBeNull();
     expect(runStoppedEvent(store)?.artifact).toBeNull();
+  });
+
+  it("task.finished 事件写入失败 → 任务改判 needs_human，运行停机原因记为基础设施错误", async () => {
+    const store = new FailingEventStore((event) => event.kind === "task.finished");
+    const workspace = new FakeWorkspace();
+
+    const result = await runSupervisor(deps({ stateStore: store, workspace }), input());
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("needs_human");
+    expect(result.value.stopReason).toBe("infrastructure_error");
+    expect(taskFinishedEvents(store)).toHaveLength(0);
+    expect(runStoppedEvent(store)).toMatchObject({
+      status: "needs_human",
+      stopReason: "infrastructure_error",
+      finalCheck: { ran: false, ok: true, errorCount: 0 },
+    });
+    expect(workspace.closeCalls).toBe(1);
+  });
+
+  it("task.finished 后的快照写入失败 → 运行终态为 needs_human", async () => {
+    const store = new FakeStore([8]);
+
+    const result = await runSupervisor(deps({ stateStore: store }), input());
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("needs_human");
+    expect(result.value.stopReason).toBe("infrastructure_error");
+    expect(taskFinishedEvents(store)[0]!.status).toBe("succeeded");
+    expect(runStoppedEvent(store)).toMatchObject({
+      status: "needs_human",
+      stopReason: "infrastructure_error",
+    });
+  });
+
+  it("收尾阶段快照写入失败 → 运行终态为 needs_human", async () => {
+    const store = new FakeStore([9]);
+
+    const result = await runSupervisor(deps({ stateStore: store }), input());
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("needs_human");
+    expect(result.value.stopReason).toBe("infrastructure_error");
+    expect(runStoppedEvent(store)).toMatchObject({
+      status: "needs_human",
+      stopReason: "infrastructure_error",
+    });
+  });
+
+  it("终态快照写入失败 → run.stopped 记为 needs_human/infrastructure_error", async () => {
+    const store = new FakeStore([10]);
+
+    const result = await runSupervisor(deps({ stateStore: store }), input());
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("needs_human");
+    expect(result.value.stopReason).toBe("infrastructure_error");
+    expect(runStoppedEvent(store)).toMatchObject({
+      status: "needs_human",
+      stopReason: "infrastructure_error",
+    });
+  });
+
+  it("run.stopped 事件写入失败 → 返回 state_store_failed 且工作区已关闭", async () => {
+    const store = new FailingEventStore((event) => event.kind === "run.stopped");
+    const workspace = new FakeWorkspace();
+
+    const result = await runSupervisor(deps({ stateStore: store, workspace }), input());
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error).toEqual({
+      code: "state_store_failed",
+      message: "无法写入 run.stopped 事件",
+    });
+    expect(workspace.closeCalls).toBe(1);
+  });
+
+  it("run.stopped 之后的快照写入失败 → 返回 state_store_failed", async () => {
+    const store = new FakeStore([11]);
+
+    const result = await runSupervisor(deps({ stateStore: store }), input());
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error).toEqual({
+      code: "state_store_failed",
+      message: "无法写入运行快照",
+    });
   });
 });
 
@@ -1625,7 +1729,7 @@ describe("supervisor: 预算记账", () => {
       source: "worker",
       usedTokens: 48,
     });
-    expect(store.current.budget?.usedTokens).toBe(48);
+    expect(store.current.budget.usedTokens).toBe(48);
   });
 
   it("意图层回传用量时写一条 source 为 intent 的预算事件，且早于本尝试的判定事件", async () => {
@@ -1912,7 +2016,7 @@ describe("supervisor: 预算熔断", () => {
 
     const lastBudget = budgetEvents(store).at(-1)!;
     expect(lastBudget.usedTokens).toBe(156);
-    expect(store.current.budget?.usedTokens).toBe(156);
+    expect(store.current.budget.usedTokens).toBe(156);
     expect(runStoppedEvent(store)?.budget).toEqual({ limit: 50, used: 156, estimated: false });
     expect(result.value.budget).toEqual({ limit: 50, usedTokens: 156, estimated: false });
   });

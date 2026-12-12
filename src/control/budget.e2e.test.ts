@@ -235,8 +235,10 @@ function fakeState(root: string): RunState {
     currentTaskId: null,
     totalAttempts: 0,
     stopReason: null,
+    budget: { limit: null, usedTokens: 0, estimated: false },
     startedAt: "2026-01-01T00:00:00.000Z",
     finishedAt: null,
+    lastSeq: 0,
   };
 }
 
@@ -370,7 +372,7 @@ function fakeDeps(options: FakeDepsOptions): SupervisorDeps {
 }
 
 function fakeInput(root: string) {
-  return { runId: FAKE_RUN_ID, repoRoot: root, baseRef: "HEAD" };
+  return { runId: FAKE_RUN_ID, repoRoot: root, baseRef: "HEAD", resume: false };
 }
 
 type TaskFinishedEvent = Extract<Event, { kind: "task.finished" }>;
