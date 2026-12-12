@@ -45,4 +45,5 @@ Toolchain facts this repo's agents keep rediscovering. Read before running shell
 ## Validation
 
 - `npm run check` runs typecheck, lint, deadcode, and tests with a branch/line coverage gate on `src/control/supervisor.ts`; it is the only acceptance command.
+- CI runs the same `npm run check` on `windows-latest` and `ubuntu-latest`. A test that depends on file permissions, path normalization, or rename-over-existing-file semantics must pass on both platforms.
 - `npm run test:ci` prints one dot per test instead of every test name; use it when only a pass/fail signal is needed.

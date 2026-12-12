@@ -29,6 +29,20 @@ export default tseslint.config(
     },
   },
   {
+    files: ["src/**/*.ts"],
+    ignores: ["**/*.test.ts"],
+    rules: {
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector:
+            "ExpressionStatement > AwaitExpression > CallExpression[callee.name=/^(emit|persist|appendEvent|write|emitChain|recordBudget|recordIntentUsage)$/]",
+          message: "落盘与事件调用返回 Result 或布尔值，必须接收返回值并传播失败。",
+        },
+      ],
+    },
+  },
+  {
     files: ["src/cli.ts"],
     rules: {
       "no-restricted-syntax": [
