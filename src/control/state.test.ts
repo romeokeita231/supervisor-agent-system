@@ -353,6 +353,71 @@ describe("file state store: 加载校验", () => {
     expect(read.error.code).toBe("read_failed");
     expect(read.error.message).toContain("budget");
   });
+
+  it("任务缺 plan 时 read_failed，并且校验信息指出字段名", async () => {
+    const dir = await tempDir();
+    const runsRoot = join(dir, "runs");
+    const store = createFileStateStore({
+      runsRoot,
+      eventLogPath: join(dir, "events.jsonl"),
+      runId: "run-1",
+    });
+    await mkdir(join(runsRoot, "run-1"), { recursive: true });
+
+    const broken = initialState() as unknown as Record<string, unknown>;
+    const tasks = broken.tasks as Record<string, Record<string, unknown>>;
+    delete tasks["src/a.ts"]!.plan;
+    await writeFile(snapshotPathOf(runsRoot, "run-1"), JSON.stringify(broken), "utf8");
+
+    const read = await store.read();
+    expect(read.ok).toBe(false);
+    if (read.ok) return;
+    expect(read.error.code).toBe("read_failed");
+    expect(read.error.message).toContain("plan");
+  });
+
+  it("taskOrder 指向不存在的任务时 read_failed", async () => {
+    const dir = await tempDir();
+    const runsRoot = join(dir, "runs");
+    const store = createFileStateStore({
+      runsRoot,
+      eventLogPath: join(dir, "events.jsonl"),
+      runId: "run-1",
+    });
+    await mkdir(join(runsRoot, "run-1"), { recursive: true });
+
+    const broken = initialState() as unknown as Record<string, unknown>;
+    broken.taskOrder = ["src/a.ts", "src/missing.ts"];
+    await writeFile(snapshotPathOf(runsRoot, "run-1"), JSON.stringify(broken), "utf8");
+
+    const read = await store.read();
+    expect(read.ok).toBe(false);
+    if (read.ok) return;
+    expect(read.error.code).toBe("read_failed");
+    expect(read.error.message).toContain("taskOrder");
+  });
+
+  it("任务缺 feedback 时 read_failed，并且校验信息指出字段名", async () => {
+    const dir = await tempDir();
+    const runsRoot = join(dir, "runs");
+    const store = createFileStateStore({
+      runsRoot,
+      eventLogPath: join(dir, "events.jsonl"),
+      runId: "run-1",
+    });
+    await mkdir(join(runsRoot, "run-1"), { recursive: true });
+
+    const broken = initialState() as unknown as Record<string, unknown>;
+    const tasks = broken.tasks as Record<string, Record<string, unknown>>;
+    delete tasks["src/a.ts"]!.feedback;
+    await writeFile(snapshotPathOf(runsRoot, "run-1"), JSON.stringify(broken), "utf8");
+
+    const read = await store.read();
+    expect(read.ok).toBe(false);
+    if (read.ok) return;
+    expect(read.error.code).toBe("read_failed");
+    expect(read.error.message).toContain("feedback");
+  });
 });
 
 describe("file state store: 事件流水", () => {

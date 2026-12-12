@@ -68,6 +68,34 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function validateTask(taskId: string, value: unknown): string | null {
+  const path = `tasks.${taskId}`;
+  if (!isPlainObject(value)) return `${path} 必须为 object`;
+  if (!isPlainObject(value.plan)) return `${path} 缺少必填字段 plan（object）`;
+  if (typeof value.plan.taskId !== "string") {
+    return `${path}.plan 缺少必填字段 taskId（string）`;
+  }
+  if (!Array.isArray(value.plan.files)) return `${path}.plan 缺少必填字段 files（array）`;
+  if (!Array.isArray(value.plan.targetDiagnostics)) {
+    return `${path}.plan 缺少必填字段 targetDiagnostics（array）`;
+  }
+  if (typeof value.status !== "string") return `${path} 缺少必填字段 status（string）`;
+  if (typeof value.attemptCount !== "number") {
+    return `${path} 缺少必填字段 attemptCount（number）`;
+  }
+  if (typeof value.consecutiveSameErrorCount !== "number") {
+    return `${path} 缺少必填字段 consecutiveSameErrorCount（number）`;
+  }
+  if (value.lastErrorSignature !== null && typeof value.lastErrorSignature !== "string") {
+    return `${path} 字段 lastErrorSignature 必须为 null 或 string`;
+  }
+  if (!Array.isArray(value.acceptedPatchIds)) {
+    return `${path} 缺少必填字段 acceptedPatchIds（array）`;
+  }
+  if (!Array.isArray(value.feedback)) return `${path} 缺少必填字段 feedback（array）`;
+  return null;
+}
+
 function validateSnapshot(value: unknown, expectedRunId: string): string | null {
   if (!isPlainObject(value)) return "快照不是 JSON 对象";
   if (typeof value.runId !== "string") return "缺少必填字段 runId（string）";
@@ -75,13 +103,36 @@ function validateSnapshot(value: unknown, expectedRunId: string): string | null 
     return `字段 runId 与绑定的运行不一致：${value.runId} !== ${expectedRunId}`;
   }
   if (typeof value.status !== "string") return "缺少必填字段 status（string）";
+  if (typeof value.autonomy !== "string") return "缺少必填字段 autonomy（string）";
+  if (!isPlainObject(value.baseline) || !Array.isArray(value.baseline.diagnostics)) {
+    return "缺少必填字段 baseline（object，且 diagnostics 为 array）";
+  }
   if (!Array.isArray(value.taskOrder)) return "缺少必填字段 taskOrder（array）";
   if (!isPlainObject(value.tasks)) return "缺少必填字段 tasks（object）";
+  if (value.currentTaskId !== null && typeof value.currentTaskId !== "string") {
+    return "字段 currentTaskId 必须为 null 或 string";
+  }
   if (typeof value.totalAttempts !== "number") return "缺少必填字段 totalAttempts（number）";
+  if (value.stopReason !== null && typeof value.stopReason !== "string") {
+    return "字段 stopReason 必须为 null 或 string";
+  }
   if (typeof value.lastSeq !== "number") return "缺少必填字段 lastSeq（number）";
   if (typeof value.startedAt !== "string") return "缺少必填字段 startedAt（string）";
+  if (value.finishedAt !== null && typeof value.finishedAt !== "string") {
+    return "字段 finishedAt 必须为 null 或 string";
+  }
   if (value.budget !== undefined && !isPlainObject(value.budget)) {
     return "字段 budget 必须为 object";
+  }
+  const tasks = value.tasks;
+  for (const taskId of value.taskOrder as unknown[]) {
+    if (typeof taskId !== "string" || tasks[taskId] === undefined) {
+      return `taskOrder 指向不存在的任务：${String(taskId)}`;
+    }
+  }
+  for (const [taskId, task] of Object.entries(tasks)) {
+    const issue = validateTask(taskId, task);
+    if (issue !== null) return issue;
   }
   return null;
 }

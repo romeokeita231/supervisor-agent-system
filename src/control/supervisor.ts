@@ -315,9 +315,10 @@ export async function runSupervisor(
     }
     state.currentTaskId = null;
 
+    const snapshotBudget = state.budget;
     ledger = createBudgetLedger(
-      state.budget?.limit ?? deps.config.budgetTokens ?? null,
-      state.budget,
+      snapshotBudget === undefined ? (deps.config.budgetTokens ?? null) : snapshotBudget.limit,
+      snapshotBudget,
     );
   } else {
     const intake = await runIntake(
@@ -670,6 +671,12 @@ export async function runSupervisor(
             break;
           }
           task.acceptedPatchIds.push(patch.patchId);
+          if (!(await persist())) {
+            infrastructureError = "无法写入 run 状态";
+            task.status = "needs_human";
+            task.taskStopReason = "infrastructure_error";
+            break;
+          }
         }
         if (exhausted) {
           stopForBudget(task);

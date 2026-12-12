@@ -1446,6 +1446,15 @@ describe("supervisor: 基础设施错误", () => {
     expectInfrastructureStop(store, result);
   });
 
+  it("验收后立即落盘失败 → needs_human/infrastructure_error，已验收补丁保留", async () => {
+    const store = new FakeStore([6]);
+
+    const result = await runSupervisor(deps({ stateStore: store }), input());
+
+    expectInfrastructureStop(store, result);
+    expect(taskFinishedEvents(store)[0]!.acceptedPatchIds).toEqual([EXPECTED_PATCH_ID]);
+  });
+
   it("已因基础设施错误停机时落盘失败不覆盖停机原因", async () => {
     const store = new FailingEventStore((event) => event.kind === "task.started", [2]);
 
