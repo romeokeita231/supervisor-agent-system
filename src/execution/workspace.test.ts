@@ -223,6 +223,50 @@ describe("createGitWorkspace", () => {
   );
 
   it(
+    "同一补丁连续应用两次都成功，文件内容只改一次",
+    async () => {
+      const repo = await createRepo();
+      repos.push(repo);
+      const workspace = createGitWorkspace();
+      const handle = track(workspace, await openWorkspace(workspace, repo, "run-apply-twice"));
+      const patch = makePatch(PATCH_A, "a.txt");
+
+      expect((await workspace.applyPatch(handle, patch)).ok).toBe(true);
+      expect((await workspace.applyPatch(handle, patch)).ok).toBe(true);
+
+      expect(await readText(join(handle.worktreeRoot, "a.txt"))).toBe("alpha changed\n");
+    },
+    TIMEOUT_MS,
+  );
+
+  it(
+    "同一补丁重复验收返回同一提交，分支不新增提交",
+    async () => {
+      const repo = await createRepo();
+      repos.push(repo);
+      const workspace = createGitWorkspace();
+      const handle = track(workspace, await openWorkspace(workspace, repo, "run-accept-twice"));
+      const base = (await git(handle.worktreeRoot, ["rev-parse", "HEAD"])).trim();
+      const patch = makePatch(PATCH_A, "a.txt");
+
+      expect((await workspace.applyPatch(handle, patch)).ok).toBe(true);
+      const first = await workspace.acceptPatch(handle, patch);
+      expect(first.ok).toBe(true);
+      if (!first.ok) return;
+
+      const second = await workspace.acceptPatch(handle, patch);
+      expect(second.ok).toBe(true);
+      if (!second.ok) return;
+
+      expect(second.value).toEqual(first.value);
+      expect((await git(handle.worktreeRoot, ["rev-list", "--count", `${base}..HEAD`])).trim()).toBe(
+        "1",
+      );
+    },
+    TIMEOUT_MS,
+  );
+
+  it(
     "同一 runId 重复打开复用同一目录与分支",
     async () => {
       const repo = await createRepo();

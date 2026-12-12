@@ -169,7 +169,7 @@ export function createGitWorkspace(): WorkspacePort {
       const added = await runGit(input.repoRoot, args);
       if (!added.ok) {
         await rm(worktreeRoot, { recursive: true, force: true }).catch(() => undefined);
-        await runGit(input.repoRoot, ["worktree", "prune"]).catch(() => undefined);
+        await runGit(input.repoRoot, ["worktree", "prune"]);
         return fail("open_failed", added.error);
       }
 
@@ -204,6 +204,15 @@ export function createGitWorkspace(): WorkspacePort {
         );
       }
       try {
+        const alreadyApplied = await runGit(handle.worktreeRoot, [
+          "apply",
+          "--reverse",
+          "--check",
+          patchFile.file,
+        ]);
+        if (alreadyApplied.ok) {
+          return { ok: true, value: undefined };
+        }
         const applied = await runGit(handle.worktreeRoot, ["apply", patchFile.file]);
         if (!applied.ok) {
           return fail("apply_failed", applied.error);
@@ -217,6 +226,24 @@ export function createGitWorkspace(): WorkspacePort {
     async acceptPatch(handle, patch: Patch): Promise<Result<AcceptedPatch, WorkspaceError>> {
       if (!records.has(recordKey(handle.worktreeRoot))) {
         return fail("accept_failed", `未打开的工作区: ${handle.worktreeRoot}`);
+      }
+
+      const status = await runGit(handle.worktreeRoot, ["status", "--porcelain"]);
+      if (!status.ok) {
+        return fail("accept_failed", status.error);
+      }
+      if (status.value.stdout.trim() === "") {
+        const lastCommit = await runGit(handle.worktreeRoot, ["log", "-1", "--format=%s"]);
+        if (!lastCommit.ok) {
+          return fail("accept_failed", lastCommit.error);
+        }
+        if (lastCommit.value.stdout.trim() === `supervisor: accept patch ${patch.patchId}`) {
+          const head = await runGit(handle.worktreeRoot, ["rev-parse", "HEAD"]);
+          if (!head.ok) {
+            return fail("accept_failed", head.error);
+          }
+          return { ok: true, value: { patchId: patch.patchId, commit: head.value.stdout.trim() } };
+        }
       }
 
       const staged = await runGit(handle.worktreeRoot, ["add", "-A"]);

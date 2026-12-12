@@ -43,6 +43,7 @@ function initialState(status: RunState["status"] = "running"): RunState {
     currentTaskId: null,
     totalAttempts: 0,
     stopReason: null,
+    budget: { limit: null, usedTokens: 0, estimated: false },
     startedAt: "2026-01-01T00:00:00.000Z",
     finishedAt: null,
     lastSeq: 0,
@@ -201,16 +202,39 @@ describe("file state store: 快照读写", () => {
       runId: "run-1",
     });
     const snapshotPath = snapshotPathOf(runsRoot, "run-1");
+    const runDir = join(runsRoot, "run-1");
 
     const first = initialState();
     first.lastSeq = 3;
     expect((await store.write(first)).ok).toBe(true);
 
-    // Windows 上把目标文件设为只读会让 rename 覆盖失败（EPERM）。
-    await chmod(snapshotPath, 0o444);
+    const second = initialState("failed");
+    second.lastSeq = 9;
+
+    if (process.platform === "win32") {
+      // Windows 上把目标文件设为只读会让 rename 覆盖失败（EPERM）。
+      await chmod(snapshotPath, 0o444);
+      try {
+        const written = await store.write(second);
+
+        expect(written.ok).toBe(false);
+        if (written.ok) return;
+        expect(written.error.code).toBe("write_failed");
+
+        const onDisk = JSON.parse(await readFile(snapshotPath, "utf8")) as RunState;
+        expect(onDisk).toEqual(first);
+
+        const entries = await readdir(runDir);
+        expect(entries).toEqual(["state.json"]);
+      } finally {
+        await chmod(snapshotPath, 0o666);
+      }
+      return;
+    }
+
+    // 类 Unix 平台 rename 覆盖只读文件会成功，改为让父目录不可写使 rename 失败。
+    await chmod(runDir, 0o555);
     try {
-      const second = initialState("failed");
-      second.lastSeq = 9;
       const written = await store.write(second);
 
       expect(written.ok).toBe(false);
@@ -219,11 +243,8 @@ describe("file state store: 快照读写", () => {
 
       const onDisk = JSON.parse(await readFile(snapshotPath, "utf8")) as RunState;
       expect(onDisk).toEqual(first);
-
-      const entries = await readdir(join(runsRoot, "run-1"));
-      expect(entries).toEqual(["state.json"]);
     } finally {
-      await chmod(snapshotPath, 0o666);
+      await chmod(runDir, 0o755);
     }
   });
 
@@ -352,6 +373,91 @@ describe("file state store: 加载校验", () => {
     if (read.ok) return;
     expect(read.error.code).toBe("read_failed");
     expect(read.error.message).toContain("budget");
+  });
+
+  it("budget 缺 usedTokens 时 read_failed，并且校验信息指出字段名", async () => {
+    const dir = await tempDir();
+    const runsRoot = join(dir, "runs");
+    const store = createFileStateStore({
+      runsRoot,
+      eventLogPath: join(dir, "events.jsonl"),
+      runId: "run-1",
+    });
+    await mkdir(join(runsRoot, "run-1"), { recursive: true });
+
+    const broken = initialState() as unknown as Record<string, unknown>;
+    delete (broken.budget as Record<string, unknown>).usedTokens;
+    await writeFile(snapshotPathOf(runsRoot, "run-1"), JSON.stringify(broken), "utf8");
+
+    const read = await store.read();
+    expect(read.ok).toBe(false);
+    if (read.ok) return;
+    expect(read.error.code).toBe("read_failed");
+    expect(read.error.message).toContain("budget.usedTokens");
+  });
+
+  it("budget.limit 为字符串时 read_failed，并且校验信息指出字段名", async () => {
+    const dir = await tempDir();
+    const runsRoot = join(dir, "runs");
+    const store = createFileStateStore({
+      runsRoot,
+      eventLogPath: join(dir, "events.jsonl"),
+      runId: "run-1",
+    });
+    await mkdir(join(runsRoot, "run-1"), { recursive: true });
+
+    const broken = initialState() as unknown as Record<string, unknown>;
+    (broken.budget as Record<string, unknown>).limit = "1000";
+    await writeFile(snapshotPathOf(runsRoot, "run-1"), JSON.stringify(broken), "utf8");
+
+    const read = await store.read();
+    expect(read.ok).toBe(false);
+    if (read.ok) return;
+    expect(read.error.code).toBe("read_failed");
+    expect(read.error.message).toContain("budget.limit");
+  });
+
+  it("command 缺 args 时 read_failed，并且校验信息指出字段名", async () => {
+    const dir = await tempDir();
+    const runsRoot = join(dir, "runs");
+    const store = createFileStateStore({
+      runsRoot,
+      eventLogPath: join(dir, "events.jsonl"),
+      runId: "run-1",
+    });
+    await mkdir(join(runsRoot, "run-1"), { recursive: true });
+
+    const broken = initialState() as unknown as Record<string, unknown>;
+    delete (broken.command as Record<string, unknown>).args;
+    await writeFile(snapshotPathOf(runsRoot, "run-1"), JSON.stringify(broken), "utf8");
+
+    const read = await store.read();
+    expect(read.ok).toBe(false);
+    if (read.ok) return;
+    expect(read.error.code).toBe("read_failed");
+    expect(read.error.message).toContain("command.args");
+  });
+
+  it("任务缺 id 时 read_failed，并且校验信息指出字段名", async () => {
+    const dir = await tempDir();
+    const runsRoot = join(dir, "runs");
+    const store = createFileStateStore({
+      runsRoot,
+      eventLogPath: join(dir, "events.jsonl"),
+      runId: "run-1",
+    });
+    await mkdir(join(runsRoot, "run-1"), { recursive: true });
+
+    const broken = initialState() as unknown as Record<string, unknown>;
+    const tasks = broken.tasks as Record<string, Record<string, unknown>>;
+    delete tasks["src/a.ts"]!.id;
+    await writeFile(snapshotPathOf(runsRoot, "run-1"), JSON.stringify(broken), "utf8");
+
+    const read = await store.read();
+    expect(read.ok).toBe(false);
+    if (read.ok) return;
+    expect(read.error.code).toBe("read_failed");
+    expect(read.error.message).toContain("tasks.src/a.ts 缺少必填字段 id");
   });
 
   it("任务缺 plan 时 read_failed，并且校验信息指出字段名", async () => {

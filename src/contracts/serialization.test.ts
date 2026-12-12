@@ -175,6 +175,7 @@ const runState: RunState = {
   currentTaskId: null,
   totalAttempts: 1,
   stopReason: "queue_empty",
+  budget: { limit: null, usedTokens: 0, estimated: false },
   startedAt: at,
   finishedAt: at,
   lastSeq: 7,
