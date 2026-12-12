@@ -316,12 +316,6 @@ export async function runSupervisor(
     state.currentTaskId = null;
 
     const snapshotBudget = state.budget;
-    if (snapshotBudget === undefined) {
-      return {
-        ok: false,
-        error: { code: "state_store_failed", message: "快照缺少预算记录，无法恢复" },
-      };
-    }
     ledger = createBudgetLedger(snapshotBudget.limit, snapshotBudget);
   } else {
     const intake = await runIntake(

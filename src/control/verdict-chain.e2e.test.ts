@@ -115,6 +115,7 @@ function emptyState(): RunState {
     currentTaskId: null,
     totalAttempts: 0,
     stopReason: null,
+    budget: { limit: null, usedTokens: 0, estimated: false },
     startedAt: "2026-01-01T00:00:00.000Z",
     finishedAt: null,
     lastSeq: 0,

@@ -56,6 +56,7 @@ function emptyState(): RunState {
     currentTaskId: null,
     totalAttempts: 0,
     stopReason: null,
+    budget: { limit: null, usedTokens: 0, estimated: false },
     startedAt: "2026-01-01T00:00:00.000Z",
     finishedAt: null,
     lastSeq: 0,
@@ -1728,7 +1729,7 @@ describe("supervisor: 预算记账", () => {
       source: "worker",
       usedTokens: 48,
     });
-    expect(store.current.budget?.usedTokens).toBe(48);
+    expect(store.current.budget.usedTokens).toBe(48);
   });
 
   it("意图层回传用量时写一条 source 为 intent 的预算事件，且早于本尝试的判定事件", async () => {
@@ -2015,7 +2016,7 @@ describe("supervisor: 预算熔断", () => {
 
     const lastBudget = budgetEvents(store).at(-1)!;
     expect(lastBudget.usedTokens).toBe(156);
-    expect(store.current.budget?.usedTokens).toBe(156);
+    expect(store.current.budget.usedTokens).toBe(156);
     expect(runStoppedEvent(store)?.budget).toEqual({ limit: 50, used: 156, estimated: false });
     expect(result.value.budget).toEqual({ limit: 50, usedTokens: 156, estimated: false });
   });

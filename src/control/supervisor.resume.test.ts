@@ -101,10 +101,12 @@ interface SnapshotOptions {
   status?: RunStatus;
   stopReason?: StopReason | null;
   lastSeq?: number;
-  budget?: BudgetState;
 }
 
-function snapshot(options: SnapshotOptions = {}): RunState {
+function snapshot(
+  options: SnapshotOptions = {},
+  budget: BudgetState = { limit: null, usedTokens: 0, estimated: false },
+): RunState {
   const list = options.tasks ?? [taskState(TASK_A)];
   const tasks: Record<string, TaskState> = {};
   for (const task of list) {
@@ -122,7 +124,7 @@ function snapshot(options: SnapshotOptions = {}): RunState {
     currentTaskId: null,
     totalAttempts: 0,
     stopReason: options.stopReason ?? null,
-    budget: options.budget ?? { limit: null, usedTokens: 0, estimated: false },
+    budget,
     startedAt: "2026-01-01T00:00:00.000Z",
     finishedAt: null,
     lastSeq: options.lastSeq ?? 0,
@@ -187,26 +189,6 @@ async function snapshotOf(store: StateStore): Promise<RunState> {
   const read = await store.read();
   if (!read.ok) throw new Error(`读取快照失败: ${read.error.message}`);
   return read.value;
-}
-
-// 文件 store 在加载校验里就会拒绝缺 budget 的快照，这里用内存端口触达 supervisor 的二次防御分支。
-class BudgetlessStore implements StateStore {
-  events: Event[] = [];
-
-  async read(): Promise<Result<RunState, StateStoreError>> {
-    const state = snapshot();
-    delete state.budget;
-    return { ok: true, value: state };
-  }
-
-  async write(): Promise<Result<void, StateStoreError>> {
-    throw new Error("拒绝恢复时不应写快照");
-  }
-
-  async appendEvent(event: Event): Promise<Result<void, StateStoreError>> {
-    this.events.push(clone(event));
-    return { ok: true, value: undefined };
-  }
 }
 
 class ResumeWorkspace implements WorkspacePort {
@@ -365,9 +347,8 @@ function patchResponse(taskId: string, usage?: EventUsage): WorkerResponse {
   };
 }
 
-function deps(overrides: Partial<SupervisorDeps> = {}): SupervisorDeps {
+function deps(overrides: Partial<SupervisorDeps> & { stateStore: StateStore }): SupervisorDeps {
   return {
-    stateStore: new BudgetlessStore(),
     workspace: new ResumeWorkspace(),
     worker: new ResumeWorker(() => patchResponse(TASK_A)),
     runner: new RecordingRunner(),
@@ -461,26 +442,6 @@ describe("supervisor 恢复: 快照校验", () => {
     if (result.ok) return;
     expect(result.error.code).toBe("state_store_failed");
     expect(result.error.message).toContain("queue_empty");
-    expect(store.events).toEqual([]);
-    expect(workspace.openCalls).toBe(0);
-    expect(workspace.closeCalls).toBe(0);
-  });
-
-  it("快照缺少预算记录时拒绝恢复 → state_store_failed，零事件且不打开工作区", async () => {
-    const store = new BudgetlessStore();
-    const workspace = new ResumeWorkspace();
-
-    const result = await runSupervisor(
-      deps({ stateStore: store, workspace, config: { ...config(), budgetTokens: 10 } }),
-      resumeInput(),
-    );
-
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.error).toEqual({
-      code: "state_store_failed",
-      message: "快照缺少预算记录，无法恢复",
-    });
     expect(store.events).toEqual([]);
     expect(workspace.openCalls).toBe(0);
     expect(workspace.closeCalls).toBe(0);
@@ -641,10 +602,12 @@ describe("supervisor 恢复: 接续运行", () => {
 
   it("预算按快照累计：40 + 20 超过 50 上限，补丁先验收再停机", async () => {
     const store = await fileStore(
-      snapshot({
-        tasks: [taskState(TASK_A)],
-        budget: { limit: 50, usedTokens: 40, estimated: false },
-      }),
+      snapshot(
+        {
+          tasks: [taskState(TASK_A)],
+        },
+        { limit: 50, usedTokens: 40, estimated: false },
+      ),
     );
     const workspace = new ResumeWorkspace();
     const worker = new ResumeWorker(() =>
@@ -671,7 +634,7 @@ describe("supervisor 恢复: 接续运行", () => {
 
   it("快照 budget.limit 为 null 时按快照恢复为无上限，不被 --budget-tokens 改写", async () => {
     const store = await fileStore(
-      snapshot({ budget: { limit: null, usedTokens: 40, estimated: false } }),
+      snapshot({}, { limit: null, usedTokens: 40, estimated: false }),
     );
     const workspace = new ResumeWorkspace();
     const worker = new ResumeWorker(() =>

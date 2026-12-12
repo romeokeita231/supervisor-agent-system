@@ -45,7 +45,7 @@ export interface RunState {
   currentTaskId: TaskId | null;
   totalAttempts: number;
   stopReason: StopReason | null;
-  budget?: BudgetState;
+  budget: BudgetState;
   startedAt: IsoTimestamp;
   finishedAt: IsoTimestamp | null;
   lastSeq: number;
