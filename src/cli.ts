@@ -172,46 +172,41 @@ function resolveRunOptions(
   let resume: { runId: string | null } | null = null;
 
   const assign = (name: string, value: string | undefined): Result<void, RunOptionsError> => {
-    if (name === "resume") {
-      if (value === undefined) {
-        resume = { runId: null };
+    switch (name) {
+      case "resume":
+        if (value === undefined) {
+          resume = { runId: null };
+          return { ok: true, value: undefined };
+        }
+        if (value.trim() === "") {
+          return invalidArguments("--resume 的运行标识不能为空");
+        }
+        resume = { runId: value };
+        return { ok: true, value: undefined };
+      case "budget-tokens": {
+        const parsed = parseBudgetTokens(value);
+        if (!parsed.ok) return parsed;
+        budgetTokens = parsed.value;
         return { ok: true, value: undefined };
       }
-      if (value.trim() === "") {
-        return invalidArguments("--resume 的运行标识不能为空");
-      }
-      resume = { runId: value };
-      return { ok: true, value: undefined };
-    }
-    if (name === "budget-tokens") {
-      const parsed = parseBudgetTokens(value);
-      if (!parsed.ok) return parsed;
-      budgetTokens = parsed.value;
-      return { ok: true, value: undefined };
-    }
-    if (value === undefined) {
-      return invalidArguments(`缺少参数值: --${name}`);
-    }
-    switch (name) {
       case "repo":
-        repoRoot = value;
-        break;
       case "base-ref":
-        baseRef = value;
-        break;
       case "command":
-        commandLine = value;
-        break;
       case "worker":
-        worker = value;
-        break;
-      case "plan":
-        planPath = value;
-        break;
+      case "plan": {
+        if (value === undefined) {
+          return invalidArguments(`缺少参数值: --${name}`);
+        }
+        if (name === "repo") repoRoot = value;
+        else if (name === "base-ref") baseRef = value;
+        else if (name === "command") commandLine = value;
+        else if (name === "worker") worker = value;
+        else planPath = value;
+        return { ok: true, value: undefined };
+      }
       default:
         return invalidArguments(`未知参数: --${name}`);
     }
-    return { ok: true, value: undefined };
   };
 
   for (let index = 0; index < argv.length; index += 1) {

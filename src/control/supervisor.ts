@@ -44,7 +44,7 @@ export interface SupervisorInput {
   runId: string;
   repoRoot: string;
   baseRef: string;
-  resume?: boolean;
+  resume: boolean;
 }
 
 export interface ResumeInfo {
@@ -283,7 +283,7 @@ export async function runSupervisor(
   deps: SupervisorDeps,
   input: SupervisorInput,
 ): Promise<Result<SupervisorOutcome, SupervisorError>> {
-  const resuming = input.resume === true;
+  const resuming = input.resume;
   let state: RunState;
   let ledger: BudgetLedger;
 
@@ -316,10 +316,13 @@ export async function runSupervisor(
     state.currentTaskId = null;
 
     const snapshotBudget = state.budget;
-    ledger = createBudgetLedger(
-      snapshotBudget === undefined ? (deps.config.budgetTokens ?? null) : snapshotBudget.limit,
-      snapshotBudget,
-    );
+    if (snapshotBudget === undefined) {
+      return {
+        ok: false,
+        error: { code: "state_store_failed", message: "快照缺少预算记录，无法恢复" },
+      };
+    }
+    ledger = createBudgetLedger(snapshotBudget.limit, snapshotBudget);
   } else {
     const intake = await runIntake(
       { runner: deps.runner },
@@ -555,7 +558,7 @@ export async function runSupervisor(
       }
 
       if (!(await persist())) {
-        infrastructureError = "无法写入 run 状态";
+        infrastructureError = "无法写入运行快照";
         task.status = "needs_human";
         task.taskStopReason = "infrastructure_error";
         break;
@@ -588,7 +591,7 @@ export async function runSupervisor(
         workerUsage !== undefined &&
         !(await recordBudget("worker", workerUsage, plan.taskId, attemptNo))
       ) {
-        infrastructureError = "无法写入 budget.recorded 事件";
+        infrastructureError = "无法写入运行快照";
         task.status = "needs_human";
         task.taskStopReason = "infrastructure_error";
         break;
@@ -646,14 +649,14 @@ export async function runSupervisor(
       }
 
       if (!(await recordIntentUsage(checked, plan.taskId, attemptNo))) {
-        infrastructureError = "无法写入 budget.recorded 事件";
+        infrastructureError = "无法写入运行快照";
         task.status = "needs_human";
         task.taskStopReason = "infrastructure_error";
         break;
       }
 
       if (!(await emitChain(checked, decision, plan, attemptNo, patch))) {
-        infrastructureError = "无法写入 verdict.recorded 事件";
+        infrastructureError = "无法写入运行快照";
         task.status = "needs_human";
         task.taskStopReason = "infrastructure_error";
         break;
@@ -672,7 +675,7 @@ export async function runSupervisor(
           }
           task.acceptedPatchIds.push(patch.patchId);
           if (!(await persist())) {
-            infrastructureError = "无法写入 run 状态";
+            infrastructureError = "无法写入运行快照";
             task.status = "needs_human";
             task.taskStopReason = "infrastructure_error";
             break;
@@ -710,12 +713,12 @@ export async function runSupervisor(
 
     const persisted = await persist();
     if (!persisted && infrastructureError === null) {
-      infrastructureError = "无法写入 run 状态";
+      infrastructureError = "无法写入运行快照";
       task.status = "needs_human";
       task.taskStopReason = "infrastructure_error";
     }
 
-    await emit((base) => ({
+    const finishedEvent = await emit((base) => ({
       ...base,
       kind: "task.finished",
       taskId: plan.taskId,
@@ -724,7 +727,16 @@ export async function runSupervisor(
       taskStopReason: task.taskStopReason,
       acceptedPatchIds: [...task.acceptedPatchIds],
     }));
-    await persist();
+    if (!finishedEvent) {
+      infrastructureError = "无法写入 task.finished 事件";
+      task.status = "needs_human";
+      task.taskStopReason = "infrastructure_error";
+    }
+    if (!(await persist())) {
+      infrastructureError = "无法写入运行快照";
+      task.status = "needs_human";
+      task.taskStopReason = "infrastructure_error";
+    }
 
     state.currentTaskId = null;
 
@@ -767,6 +779,10 @@ export async function runSupervisor(
   const artifact: ArtifactRef | null = produced.ok ? produced.value : null;
   await deps.workspace.close(handle);
 
+  if (!(await persist())) {
+    infrastructureError = "无法写入运行快照";
+  }
+
   const counts: RunCounts = { succeeded: 0, failed: 0, needsHuman: 0, pending: 0 };
   for (const taskId of state.taskOrder) {
     const task = state.tasks[taskId]!;
@@ -785,7 +801,7 @@ export async function runSupervisor(
     status = "succeeded";
   }
 
-  const stopReason: StopReason =
+  let stopReason: StopReason =
     infrastructureError !== null
       ? "infrastructure_error"
       : budgetExhausted
@@ -803,8 +819,14 @@ export async function runSupervisor(
 
   const budget = ledger.snapshot();
 
-  await persist();
-  await emit((base) => ({
+  if (!(await persist())) {
+    status = "needs_human";
+    stopReason = "infrastructure_error";
+    state.status = status;
+    state.stopReason = stopReason;
+  }
+
+  const stopped = await emit((base) => ({
     ...base,
     kind: "run.stopped",
     status,
@@ -816,7 +838,19 @@ export async function runSupervisor(
     artifact,
     budget: { limit: budget.limit, used: budget.usedTokens, estimated: budget.estimated },
   }));
-  await persist();
+  if (!stopped) {
+    return {
+      ok: false,
+      error: { code: "state_store_failed", message: "无法写入 run.stopped 事件" },
+    };
+  }
+
+  if (!(await persist())) {
+    return {
+      ok: false,
+      error: { code: "state_store_failed", message: "无法写入运行快照" },
+    };
+  }
 
   return {
     ok: true,

@@ -494,6 +494,15 @@ describe("cli run: 恢复参数解析", () => {
     }
   });
 
+  it("单独出现的未知参数报未知参数而不是缺少参数值", async () => {
+    stderr = "";
+    const code = await main(["run", "--bogus"]);
+
+    expect(code).toBe(2);
+    expect(stderr).toContain("未知参数: --bogus");
+    expect(stderr).not.toContain("缺少参数值");
+  });
+
   it("裸 --resume 不吞掉后续参数，无可恢复快照时退出码 2", async () => {
     const repo = await tempDir("supervisor-cli-resume-bare-");
     const planPath = await writePlanWithUsage({ inputTokens: 1, outputTokens: 1 });

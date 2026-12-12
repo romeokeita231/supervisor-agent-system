@@ -281,7 +281,7 @@ function deps(overrides: Partial<SupervisorDeps> = {}): SupervisorDeps {
 }
 
 function input() {
-  return { runId: RUN_ID, repoRoot, baseRef: "HEAD" };
+  return { runId: RUN_ID, repoRoot, baseRef: "HEAD", resume: false };
 }
 
 type VerdictEvent = Extract<Event, { kind: "verdict.recorded" }>;

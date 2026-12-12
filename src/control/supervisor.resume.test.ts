@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { CommandSpec } from "../contracts/diagnostic";
 import type { Event, EventUsage } from "../contracts/event";
 import type { Patch } from "../contracts/patch";
@@ -29,6 +29,7 @@ import type {
 } from "../contracts/state";
 import type { TaskPlan } from "../contracts/task";
 import type { Verdict, VerdictLayer, VerdictReason, VerifierOutcome } from "../contracts/verdict";
+import { createFileStateStore } from "./state";
 import type { VerifyRequest, Verifier, VerifierError } from "./verifier-mech";
 import { runSupervisor, type SupervisorConfig, type SupervisorDeps } from "./supervisor";
 
@@ -38,6 +39,7 @@ const TASK_B = "src/b.ts";
 
 let repoRoot: string;
 let worktreeRoot: string;
+const storeDirs: string[] = [];
 
 beforeAll(async () => {
   repoRoot = await mkdtemp(join(tmpdir(), "supervisor-resume-"));
@@ -46,6 +48,10 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await rm(repoRoot, { recursive: true, force: true });
+});
+
+afterEach(async () => {
+  await Promise.all(storeDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
 function clone<T>(value: T): T {
@@ -104,7 +110,7 @@ function snapshot(options: SnapshotOptions = {}): RunState {
   for (const task of list) {
     tasks[task.id] = task;
   }
-  const state: RunState = {
+  return {
     runId: RUN_ID,
     status: options.status ?? "running",
     autonomy: "L3",
@@ -116,39 +122,29 @@ function snapshot(options: SnapshotOptions = {}): RunState {
     currentTaskId: null,
     totalAttempts: 0,
     stopReason: options.stopReason ?? null,
+    budget: options.budget ?? { limit: null, usedTokens: 0, estimated: false },
     startedAt: "2026-01-01T00:00:00.000Z",
     finishedAt: null,
     lastSeq: options.lastSeq ?? 0,
   };
-  if (options.budget !== undefined) {
-    state.budget = options.budget;
-  }
-  return state;
 }
 
 interface StoreOptions {
-  readFails?: boolean;
   failWritesAt?: number[];
   failEvents?: (event: Event) => boolean;
 }
 
-class ResumeStore implements StateStore {
+class InjectableStore implements StateStore {
   events: Event[] = [];
   writes = 0;
-  current: RunState;
 
   constructor(
-    initial: RunState,
+    private readonly inner: StateStore,
     private readonly options: StoreOptions = {},
-  ) {
-    this.current = clone(initial);
-  }
+  ) {}
 
-  async read(): Promise<Result<RunState, StateStoreError>> {
-    if (this.options.readFails === true) {
-      return { ok: false, error: { code: "read_failed", message: "快照不可读" } };
-    }
-    return { ok: true, value: clone(this.current) };
+  read(): Promise<Result<RunState, StateStoreError>> {
+    return this.inner.read();
   }
 
   async write(next: RunState): Promise<Result<void, StateStoreError>> {
@@ -156,14 +152,58 @@ class ResumeStore implements StateStore {
     if ((this.options.failWritesAt ?? []).includes(this.writes)) {
       return { ok: false, error: { code: "write_failed", message: `快照写入失败 #${this.writes}` } };
     }
-    this.current = clone(next);
-    return { ok: true, value: undefined };
+    return this.inner.write(next);
   }
 
   async appendEvent(event: Event): Promise<Result<void, StateStoreError>> {
     if (this.options.failEvents?.(event) === true) {
       return { ok: false, error: { code: "event_append_failed", message: "事件写入失败" } };
     }
+    const appended = await this.inner.appendEvent(event);
+    if (appended.ok) this.events.push(clone(event));
+    return appended;
+  }
+}
+
+async function fileStore(
+  seed?: RunState,
+  options: StoreOptions = {},
+): Promise<InjectableStore> {
+  const dir = await mkdtemp(join(tmpdir(), "supervisor-resume-store-"));
+  storeDirs.push(dir);
+  const inner = createFileStateStore({
+    runsRoot: join(dir, "runs"),
+    eventLogPath: join(dir, "events.jsonl"),
+    runId: RUN_ID,
+  });
+  if (seed !== undefined) {
+    const written = await inner.write(seed);
+    if (!written.ok) throw new Error(`预置快照失败: ${written.error.message}`);
+  }
+  return new InjectableStore(inner, options);
+}
+
+async function snapshotOf(store: StateStore): Promise<RunState> {
+  const read = await store.read();
+  if (!read.ok) throw new Error(`读取快照失败: ${read.error.message}`);
+  return read.value;
+}
+
+// 文件 store 在加载校验里就会拒绝缺 budget 的快照，这里用内存端口触达 supervisor 的二次防御分支。
+class BudgetlessStore implements StateStore {
+  events: Event[] = [];
+
+  async read(): Promise<Result<RunState, StateStoreError>> {
+    const state = snapshot();
+    delete state.budget;
+    return { ok: true, value: state };
+  }
+
+  async write(): Promise<Result<void, StateStoreError>> {
+    throw new Error("拒绝恢复时不应写快照");
+  }
+
+  async appendEvent(event: Event): Promise<Result<void, StateStoreError>> {
     this.events.push(clone(event));
     return { ok: true, value: undefined };
   }
@@ -327,7 +367,7 @@ function patchResponse(taskId: string, usage?: EventUsage): WorkerResponse {
 
 function deps(overrides: Partial<SupervisorDeps> = {}): SupervisorDeps {
   return {
-    stateStore: new ResumeStore(snapshot()),
+    stateStore: new BudgetlessStore(),
     workspace: new ResumeWorkspace(),
     worker: new ResumeWorker(() => patchResponse(TASK_A)),
     runner: new RecordingRunner(),
@@ -347,29 +387,29 @@ type BudgetEvent = Extract<Event, { kind: "budget.recorded" }>;
 type RunStoppedEvent = Extract<Event, { kind: "run.stopped" }>;
 type RunResumedEvent = Extract<Event, { kind: "run.resumed" }>;
 
-function resumedEvent(store: ResumeStore): RunResumedEvent | undefined {
+function resumedEvent(store: { events: Event[] }): RunResumedEvent | undefined {
   return store.events.find((event): event is RunResumedEvent => event.kind === "run.resumed");
 }
 
-function taskStartedEvents(store: ResumeStore): TaskStartedEvent[] {
+function taskStartedEvents(store: { events: Event[] }): TaskStartedEvent[] {
   return store.events.filter((event): event is TaskStartedEvent => event.kind === "task.started");
 }
 
-function taskFinishedEvents(store: ResumeStore): TaskFinishedEvent[] {
+function taskFinishedEvents(store: { events: Event[] }): TaskFinishedEvent[] {
   return store.events.filter((event): event is TaskFinishedEvent => event.kind === "task.finished");
 }
 
-function budgetEvents(store: ResumeStore): BudgetEvent[] {
+function budgetEvents(store: { events: Event[] }): BudgetEvent[] {
   return store.events.filter((event): event is BudgetEvent => event.kind === "budget.recorded");
 }
 
-function runStoppedEvent(store: ResumeStore): RunStoppedEvent | undefined {
+function runStoppedEvent(store: { events: Event[] }): RunStoppedEvent | undefined {
   return store.events.find((event): event is RunStoppedEvent => event.kind === "run.stopped");
 }
 
 describe("supervisor 恢复: 快照校验", () => {
   it("读快照失败 → state_store_failed，零事件且不打开工作区", async () => {
-    const store = new ResumeStore(snapshot(), { readFails: true });
+    const store = await fileStore();
     const workspace = new ResumeWorkspace();
     const runner = new RecordingRunner();
 
@@ -378,7 +418,7 @@ describe("supervisor 恢复: 快照校验", () => {
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.error.code).toBe("state_store_failed");
-    expect(result.error.message).toBe("快照不可读");
+    expect(result.error.message).toContain("读取快照失败");
     expect(store.events).toEqual([]);
     expect(workspace.openCalls).toBe(0);
     expect(workspace.closeCalls).toBe(0);
@@ -386,7 +426,7 @@ describe("supervisor 恢复: 快照校验", () => {
   });
 
   it("快照已 succeeded → 拒绝恢复且不打开也不关闭工作区", async () => {
-    const store = new ResumeStore(
+    const store = await fileStore(
       snapshot({
         status: "succeeded",
         tasks: [
@@ -412,7 +452,7 @@ describe("supervisor 恢复: 快照校验", () => {
   });
 
   it("快照 stopReason 非 null → 拒绝恢复", async () => {
-    const store = new ResumeStore(snapshot({ stopReason: "queue_empty" }));
+    const store = await fileStore(snapshot({ stopReason: "queue_empty" }));
     const workspace = new ResumeWorkspace();
 
     const result = await runSupervisor(deps({ stateStore: store, workspace }), resumeInput());
@@ -425,11 +465,31 @@ describe("supervisor 恢复: 快照校验", () => {
     expect(workspace.openCalls).toBe(0);
     expect(workspace.closeCalls).toBe(0);
   });
+
+  it("快照缺少预算记录时拒绝恢复 → state_store_failed，零事件且不打开工作区", async () => {
+    const store = new BudgetlessStore();
+    const workspace = new ResumeWorkspace();
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, workspace, config: { ...config(), budgetTokens: 10 } }),
+      resumeInput(),
+    );
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error).toEqual({
+      code: "state_store_failed",
+      message: "快照缺少预算记录，无法恢复",
+    });
+    expect(store.events).toEqual([]);
+    expect(workspace.openCalls).toBe(0);
+    expect(workspace.closeCalls).toBe(0);
+  });
 });
 
 describe("supervisor 恢复: 接续运行", () => {
   it("跳过已终态任务，run.resumed 报告接续任务、尝试号与跳过数", async () => {
-    const store = new ResumeStore(
+    const store = await fileStore(
       snapshot({
         lastSeq: 10,
         tasks: [
@@ -475,7 +535,7 @@ describe("supervisor 恢复: 接续运行", () => {
   });
 
   it("全部任务已终态时 run.resumed 的 taskId 为 null、attemptNo 为 0", async () => {
-    const store = new ResumeStore(
+    const store = await fileStore(
       snapshot({
         lastSeq: 5,
         tasks: [
@@ -501,7 +561,7 @@ describe("supervisor 恢复: 接续运行", () => {
   });
 
   it("崩溃任务退回 pending：尝试号续接，归位由循环里的 resetToAccepted 完成", async () => {
-    const store = new ResumeStore(
+    const store = await fileStore(
       snapshot({ tasks: [taskState(TASK_A, { status: "running", attemptCount: 1 })] }),
     );
     const workspace = new ResumeWorkspace();
@@ -513,13 +573,13 @@ describe("supervisor 恢复: 接续运行", () => {
     expect(resumedEvent(store)).toMatchObject({ taskId: TASK_A, attemptNo: 2, skippedTasks: 0 });
     expect(taskStartedEvents(store)[0]!.attemptNo).toBe(2);
     expect(workspace.resetCalls).toBe(2);
-    expect(store.current.tasks[TASK_A]!.attemptCount).toBe(2);
+    expect((await snapshotOf(store)).tasks[TASK_A]!.attemptCount).toBe(2);
     expect(taskFinishedEvents(store)[0]).toMatchObject({ status: "succeeded", attempts: 2 });
   });
 
   it("同错签名与计数接续：恢复后再次同签名直接 same_error_twice", async () => {
     const signature = "mec|reason:target_diagnostic_remaining|target:src/a.ts:TS2322";
-    const store = new ResumeStore(
+    const store = await fileStore(
       snapshot({
         tasks: [
           taskState(TASK_A, {
@@ -541,11 +601,11 @@ describe("supervisor 恢复: 接续运行", () => {
       taskStopReason: "same_error_twice",
       attempts: 2,
     });
-    expect(store.current.tasks[TASK_A]!.consecutiveSameErrorCount).toBe(2);
+    expect((await snapshotOf(store)).tasks[TASK_A]!.consecutiveSameErrorCount).toBe(2);
   });
 
   it("退回意见取快照 feedback 交给执行方", async () => {
-    const store = new ResumeStore(
+    const store = await fileStore(
       snapshot({
         tasks: [
           taskState(TASK_A, { attemptCount: 1, feedback: ["mec: 残留目标错误 src/a.ts:TS2322"] }),
@@ -561,7 +621,7 @@ describe("supervisor 恢复: 接续运行", () => {
   });
 
   it("重试时退回意见写回快照", async () => {
-    const store = new ResumeStore(snapshot());
+    const store = await fileStore(snapshot());
     const verifiers = chain((req, index) =>
       index === 0
         ? outcome(req, "mec", "fail", { reasons: [remaining(TASK_A)] })
@@ -574,13 +634,13 @@ describe("supervisor 恢复: 接续运行", () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(worker.requests[1]!.feedback).toEqual([`target_diagnostic_remaining: 残留目标错误: ${TASK_A}:TS2322`]);
-    expect(store.current.tasks[TASK_A]!.feedback).toEqual([
+    expect((await snapshotOf(store)).tasks[TASK_A]!.feedback).toEqual([
       `target_diagnostic_remaining: 残留目标错误: ${TASK_A}:TS2322`,
     ]);
   });
 
   it("预算按快照累计：40 + 20 超过 50 上限，补丁先验收再停机", async () => {
-    const store = new ResumeStore(
+    const store = await fileStore(
       snapshot({
         tasks: [taskState(TASK_A)],
         budget: { limit: 50, usedTokens: 40, estimated: false },
@@ -606,11 +666,11 @@ describe("supervisor 恢复: 接续运行", () => {
     });
     expect(result.value.stopReason).toBe("budget_exhausted");
     expect(result.value.budget).toEqual({ limit: 50, usedTokens: 60, estimated: false });
-    expect(store.current.budget).toEqual({ limit: 50, usedTokens: 60, estimated: false });
+    expect((await snapshotOf(store)).budget).toEqual({ limit: 50, usedTokens: 60, estimated: false });
   });
 
   it("快照 budget.limit 为 null 时按快照恢复为无上限，不被 --budget-tokens 改写", async () => {
-    const store = new ResumeStore(
+    const store = await fileStore(
       snapshot({ budget: { limit: null, usedTokens: 40, estimated: false } }),
     );
     const workspace = new ResumeWorkspace();
@@ -632,39 +692,20 @@ describe("supervisor 恢复: 接续运行", () => {
     });
     expect(result.value.status).toBe("succeeded");
     expect(result.value.budget).toEqual({ limit: null, usedTokens: 80, estimated: false });
-    expect(store.current.budget).toEqual({ limit: null, usedTokens: 80, estimated: false });
-  });
-
-  it("快照没有 budget 时按配置上限恢复", async () => {
-    const store = new ResumeStore(snapshot());
-    const workspace = new ResumeWorkspace();
-    const worker = new ResumeWorker(() =>
-      patchResponse(TASK_A, { inputTokens: 8, outputTokens: 4 }),
-    );
-
-    const result = await runSupervisor(
-      deps({ stateStore: store, workspace, worker, config: { ...config(), budgetTokens: 10 } }),
-      resumeInput(),
-    );
-
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    expect(workspace.acceptCalls).toBe(1);
-    expect(result.value.stopReason).toBe("budget_exhausted");
-    expect(result.value.budget).toEqual({ limit: 10, usedTokens: 12, estimated: false });
+    expect((await snapshotOf(store)).budget).toEqual({ limit: null, usedTokens: 80, estimated: false });
   });
 
   it("事件序号从 lastSeq 接续并单调递增", async () => {
-    const store = new ResumeStore(snapshot({ lastSeq: 10 }));
+    const store = await fileStore(snapshot({ lastSeq: 10 }));
 
     await runSupervisor(deps({ stateStore: store }), resumeInput());
 
     expect(store.events.map((event) => event.seq)).toEqual([11, 12, 13, 14, 15, 16, 17]);
-    expect(store.current.lastSeq).toBe(17);
+    expect((await snapshotOf(store)).lastSeq).toBe(17);
   });
 
   it("已验收补丁跳过提交：acceptPatch 不调用，任务照常成功", async () => {
-    const store = new ResumeStore(
+    const store = await fileStore(
       snapshot({
         tasks: [taskState(TASK_A, { attemptCount: 1, acceptedPatchIds: [patchIdFor(TASK_A)] })],
       }),
@@ -688,7 +729,7 @@ describe("supervisor 恢复: 接续运行", () => {
   });
 
   it("恢复不跑基线扫描，终检照常", async () => {
-    const store = new ResumeStore(snapshot());
+    const store = await fileStore(snapshot());
     const runner = new RecordingRunner();
 
     await runSupervisor(deps({ stateStore: store, runner }), resumeInput());
@@ -700,7 +741,7 @@ describe("supervisor 恢复: 接续运行", () => {
 
 describe("supervisor 恢复: 基础设施错误", () => {
   function expectInfrastructureStop(
-    store: ResumeStore,
+    store: { events: Event[] },
     result: Awaited<ReturnType<typeof runSupervisor>>,
   ): void {
     expect(result.ok).toBe(true);
@@ -719,7 +760,7 @@ describe("supervisor 恢复: 基础设施错误", () => {
   }
 
   it("run.resumed 写入失败 → state_store_failed 并关闭工作区", async () => {
-    const store = new ResumeStore(snapshot(), {
+    const store = await fileStore(snapshot(), {
       failEvents: (event) => event.kind === "run.resumed",
     });
     const workspace = new ResumeWorkspace();
@@ -737,7 +778,7 @@ describe("supervisor 恢复: 基础设施错误", () => {
   });
 
   it("run.resumed 后的快照写入失败 → state_store_failed 并关闭工作区", async () => {
-    const store = new ResumeStore(snapshot(), { failWritesAt: [1] });
+    const store = await fileStore(snapshot(), { failWritesAt: [1] });
     const workspace = new ResumeWorkspace();
 
     const result = await runSupervisor(deps({ stateStore: store, workspace }), resumeInput());
@@ -749,7 +790,7 @@ describe("supervisor 恢复: 基础设施错误", () => {
   });
 
   it("预算记帐落盘失败 → needs_human + infrastructure_error", async () => {
-    const store = new ResumeStore(snapshot(), { failWritesAt: [3] });
+    const store = await fileStore(snapshot(), { failWritesAt: [3] });
     const worker = new ResumeWorker(() =>
       patchResponse(TASK_A, { inputTokens: 10, outputTokens: 2 }),
     );
@@ -760,7 +801,7 @@ describe("supervisor 恢复: 基础设施错误", () => {
   });
 
   it("判定记录落盘失败 → needs_human + infrastructure_error，后续判定事件不再写入", async () => {
-    const store = new ResumeStore(snapshot(), { failWritesAt: [4] });
+    const store = await fileStore(snapshot(), { failWritesAt: [4] });
 
     const result = await runSupervisor(deps({ stateStore: store }), resumeInput());
 
@@ -769,7 +810,7 @@ describe("supervisor 恢复: 基础设施错误", () => {
   });
 
   it("接受补丁后立即落盘失败 → needs_human + infrastructure_error", async () => {
-    const store = new ResumeStore(snapshot(), { failWritesAt: [6] });
+    const store = await fileStore(snapshot(), { failWritesAt: [6] });
 
     const result = await runSupervisor(deps({ stateStore: store }), resumeInput());
 
@@ -778,7 +819,7 @@ describe("supervisor 恢复: 基础设施错误", () => {
   });
 
   it("任务结束落盘失败 → needs_human + infrastructure_error", async () => {
-    const store = new ResumeStore(snapshot(), { failWritesAt: [7] });
+    const store = await fileStore(snapshot(), { failWritesAt: [7] });
 
     const result = await runSupervisor(deps({ stateStore: store }), resumeInput());
 
@@ -788,11 +829,11 @@ describe("supervisor 恢复: 基础设施错误", () => {
 
 describe("supervisor 恢复: 结果形状", () => {
   it("新运行时 resumed 为 null", async () => {
-    const store = new ResumeStore(snapshot());
+    const store = await fileStore();
 
     const result = await runSupervisor(
       deps({ stateStore: store }),
-      { runId: RUN_ID, repoRoot, baseRef: "HEAD" },
+      { runId: RUN_ID, repoRoot, baseRef: "HEAD", resume: false },
     );
 
     expect(result.ok).toBe(true);
@@ -801,7 +842,7 @@ describe("supervisor 恢复: 结果形状", () => {
   });
 
   it("终态由快照里的任务状态统计", async () => {
-    const store = new ResumeStore(
+    const store = await fileStore(
       snapshot({
         tasks: [
           taskState(TASK_A, { status: "needs_human", attemptCount: 2, taskStopReason: "worker_blocked" }),

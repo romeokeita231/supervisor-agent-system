@@ -371,7 +371,7 @@ function fakeDeps(options: FakeDepsOptions): SupervisorDeps {
 }
 
 function fakeInput(root: string) {
-  return { runId: FAKE_RUN_ID, repoRoot: root, baseRef: "HEAD" };
+  return { runId: FAKE_RUN_ID, repoRoot: root, baseRef: "HEAD", resume: false };
 }
 
 type TaskFinishedEvent = Extract<Event, { kind: "task.finished" }>;
