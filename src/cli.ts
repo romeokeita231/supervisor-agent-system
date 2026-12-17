@@ -14,8 +14,10 @@ import { createVerifierMech, type Verifier } from "./control/verifier-mech";
 import { createVerifierScope } from "./control/verifier-scope";
 import { createNodeCommandRunner } from "./execution/runner";
 import { createGitWorkspace } from "./execution/workspace";
+import { splitCommandLine } from "./eval/command";
 import type { EvalDeps } from "./eval/deps";
 import { runEvalCommand } from "./eval/eval-cli";
+import { createCommitLookup, createRepoCommit } from "./eval/git-adapters";
 import {
   createModelWorkerFromEnv,
   MODEL_ENV,
@@ -66,16 +68,6 @@ function createVerifierChain(runner: CommandRunner): Verifier[] {
       },
     }),
   ];
-}
-
-function splitCommandLine(input: string): string[] {
-  const tokens: string[] = [];
-  const pattern = /"([^"]*)"|'([^']*)'|(\S+)/g;
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(input)) !== null) {
-    tokens.push(match.at(1) ?? match.at(2) ?? match.at(3) ?? "");
-  }
-  return tokens.filter((token) => token.length > 0);
 }
 
 function resolveOptions(
@@ -304,27 +296,9 @@ export async function runCommand(argv: string[], overrides: RunOverrides = {}): 
 
   const workerName = options.worker ?? "scripted";
 
-  if (workerName === "model") {
-    const missing = missingModelEnvKeys(process.env);
-    if (missing.length > 0) {
-      process.stderr.write(`缺少模型配置环境变量: ${missing.join(", ")}\n`);
-      return 2;
-    }
-  }
-
-  const missingIntent = missingIntentEnvKeys(process.env);
-  if (missingIntent.length > 0) {
-    process.stderr.write(`缺少意图配置环境变量: ${missingIntent.join(", ")}\n`);
-    return 2;
-  }
-
-  if (
-    workerName === "model" &&
-    (process.env[INTENT_ENV.model] ?? "").trim() === (process.env[MODEL_ENV.model] ?? "").trim()
-  ) {
-    process.stderr.write(
-      `意图模型名不能与执行方模型名相同（${INTENT_ENV.model} 与 ${MODEL_ENV.model}）\n`,
-    );
+  const envProblem = modelEnvProblem(workerName === "model");
+  if (envProblem !== null) {
+    process.stderr.write(`${envProblem}\n`);
     return 2;
   }
 
@@ -437,70 +411,37 @@ function createEvalDeps(): EvalDeps {
   return {
     now: () => new Date(),
     evalRoot: join(cwd, ".supervisor", "eval"),
-    repoCommit: async () => {
-      const result = await runner.run({
-        command: "git",
-        args: ["rev-parse", "HEAD"],
-        cwd,
-      });
-      if (!result.ok) {
-        return { ok: false, error: { message: result.error.message } };
-      }
-      if (result.value.exitCode !== 0) {
-        return {
-          ok: false,
-          error: {
-            message:
-              result.value.stderr.trim() || `git rev-parse 退出码 ${result.value.exitCode}`,
-          },
-        };
-      }
-      return { ok: true, value: result.value.stdout.trim() };
-    },
-    lookupCommits: async ({ cloneRoot, runId, patchIds }) => {
-      const result = await runner.run({
-        command: "git",
-        args: ["log", "--format=%H%x09%s", `supervisor/${runId}`],
-        cwd: cloneRoot,
-      });
-      if (!result.ok) {
-        return { ok: false, error: { message: result.error.message } };
-      }
-      if (result.value.exitCode !== 0) {
-        return {
-          ok: false,
-          error: {
-            message:
-              result.value.stderr.trim() || `git log 退出码 ${result.value.exitCode}`,
-          },
-        };
-      }
-      const found = new Map<string, string>();
-      for (const line of result.value.stdout.split(/\r?\n/)) {
-        const separator = line.indexOf("\t");
-        if (separator < 0) continue;
-        const commit = line.slice(0, separator).trim();
-        const subject = line.slice(separator + 1);
-        const prefix = "supervisor: accept patch ";
-        if (subject.startsWith(prefix)) {
-          found.set(subject.slice(prefix.length), commit);
-        }
-      }
-      const missing = patchIds.filter((patchId) => !found.has(patchId));
-      if (missing.length > 0) {
-        return {
-          ok: false,
-          error: { message: `提交反查失败，缺少补丁 ${missing.join(", ")} 的接受提交` },
-        };
-      }
-      return { ok: true, value: found };
-    },
+    repoCommit: createRepoCommit(runner, cwd),
+    lookupCommits: createCommitLookup(runner),
     runner,
     workspace: createGitWorkspace(),
     worker: createModelWorkerFromEnv(process.env),
     verifiers: createVerifierChain(runner),
     newRunId: () => randomUUID(),
+    log: (message: string) => {
+      process.stdout.write(`${message}\n`);
+    },
   };
+}
+
+function modelEnvProblem(requireModel: boolean): string | null {
+  if (requireModel) {
+    const missing = missingModelEnvKeys(process.env);
+    if (missing.length > 0) {
+      return `缺少模型配置环境变量: ${missing.join(", ")}`;
+    }
+  }
+  const missingIntent = missingIntentEnvKeys(process.env);
+  if (missingIntent.length > 0) {
+    return `缺少意图配置环境变量: ${missingIntent.join(", ")}`;
+  }
+  if (
+    requireModel &&
+    (process.env[INTENT_ENV.model] ?? "").trim() === (process.env[MODEL_ENV.model] ?? "").trim()
+  ) {
+    return `意图模型名不能与执行方模型名相同（${INTENT_ENV.model} 与 ${MODEL_ENV.model}）`;
+  }
+  return null;
 }
 
 export async function main(argv: string[]): Promise<number> {
@@ -508,15 +449,9 @@ export async function main(argv: string[]): Promise<number> {
     return runCommand(argv.slice(1));
   }
   if (argv[0] === "eval") {
-    const missing = [...missingModelEnvKeys(process.env), ...missingIntentEnvKeys(process.env)];
-    if (missing.length > 0) {
-      process.stderr.write(`缺少模型或意图配置环境变量: ${missing.join(", ")}\n`);
-      return 2;
-    }
-    if ((process.env[INTENT_ENV.model] ?? "").trim() === (process.env[MODEL_ENV.model] ?? "").trim()) {
-      process.stderr.write(
-        `意图模型名不能与执行方模型名相同（${INTENT_ENV.model} 与 ${MODEL_ENV.model}）\n`,
-      );
+    const problem = modelEnvProblem(true);
+    if (problem !== null) {
+      process.stderr.write(`${problem}\n`);
       return 2;
     }
     return runEvalCommand(argv.slice(1), createEvalDeps());

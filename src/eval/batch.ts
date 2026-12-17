@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { IsoTimestamp } from "../contracts/ids";
 import type { Result } from "../contracts/result";
 import type { RunCounts, RunStatus, StopReason } from "../contracts/state";
+import { isPlainObject } from "./json";
 
 export const BATCH_SCHEMA_VERSION = 1;
 
@@ -64,10 +65,6 @@ export function batchDir(evalRoot: string, batchId: string): string {
 
 export function batchRecordPath(evalRoot: string, batchId: string): string {
   return join(batchDir(evalRoot, batchId), "batch.json");
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function validateBatch(value: unknown, expectedBatchId: string): string | null {

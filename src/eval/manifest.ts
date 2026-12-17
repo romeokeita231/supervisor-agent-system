@@ -1,4 +1,5 @@
 import type { Result } from "../contracts/result";
+import { isNonEmptyString, isPlainObject } from "./json";
 
 export const MANIFEST_SCHEMA_VERSION = 1;
 
@@ -41,14 +42,6 @@ export type EvalValidationError = {
 
 const COMMIT_PATTERN = /^[0-9a-f]{40}$/;
 const TS_CODE_PATTERN = /^TS\d+$/;
-
-export function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === "string" && value.trim().length > 0;
-}
 
 export function sampleKey(projectId: string, commit: string, file: string): string {
   return `${projectId}@${commit}:${file}`;

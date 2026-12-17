@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -143,9 +143,25 @@ describe("collect: 采集执行", () => {
       { file: "src/a.ts", line: 3, column: 7, code: "TS2322", message: "类型错误" },
     ]);
     const specs = runner.calls.map((spec) => `${spec.command} ${spec.args.join(" ")}`.trim());
-    expect(specs[0]).toContain("clone");
+    expect(specs.some((line) => line.includes("clone"))).toBe(true);
     expect(specs).toContain("npm ci");
     expect(specs.some((line) => line.includes("tsc"))).toBe(true);
+  });
+
+  it("克隆目录 HEAD 等于清单 commit 时复用，支持重跑采集", async () => {
+    const evalRoot = await mkdtemp(join(tmpdir(), "eval-collect-"));
+    dirs.push(evalRoot);
+    const runner = new FakeEvalRunner({
+      diagnostics: () => "src/a.ts(3,7): error TS2322: 类型错误\n",
+    });
+
+    const first = await collectProject(runner, evalRoot, project());
+    expect(first.ok).toBe(true);
+    await mkdir(join(evalRoot, "repos", "p1"), { recursive: true });
+    const second = await collectProject(runner, evalRoot, project());
+
+    expect(second.ok).toBe(true);
+    expect(runner.cloneCount()).toBe(1);
   });
 
   it("采集主入口写出清单与金标准骨架文件", async () => {

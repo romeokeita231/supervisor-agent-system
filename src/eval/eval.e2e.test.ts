@@ -326,6 +326,40 @@ describe("eval 端到端：重跑与聚合失败", () => {
     expect(await pathExists(join(evalRoot, "batches", BATCH, "report.md"))).toBe(false);
   });
 
+  it("--recompute 只读落盘产物重算报告，不克隆也不调用模型", async () => {
+    const evalRoot = await tempDir("eval-e2e-root-");
+    const inputs = await writeInputs();
+    expect(await runEvalCommand(args(inputs, ["--batch", BATCH]), deps(evalRoot))).toBe(0);
+    const reportPath = join(evalRoot, "batches", BATCH, "report.md");
+    const before = await readFile(reportPath, "utf8");
+
+    const runner = new FakeEvalRunner({ diagnostics: projectDiagnostics });
+    const worker = new FakeWorker(() => {
+      throw new Error("重算不应调用模型");
+    });
+    const code = await runEvalCommand(
+      args(inputs, ["--batch", BATCH, "--recompute"]),
+      deps(evalRoot, { runner, worker }),
+    );
+
+    expect(code).toBe(0);
+    expect(runner.calls).toEqual([]);
+    expect(await readFile(reportPath, "utf8")).toBe(before);
+  });
+
+  it("--recompute 指向不存在的批次时退出码 2", async () => {
+    const evalRoot = await tempDir("eval-e2e-root-");
+    const inputs = await writeInputs();
+
+    const code = await runEvalCommand(
+      args(inputs, ["--batch", BATCH, "--recompute"]),
+      deps(evalRoot),
+    );
+
+    expect(code).toBe(2);
+    expect(stderr).toContain("批次不存在");
+  });
+
   it("预标在开跑后改动时整批报错", async () => {
     const evalRoot = await tempDir("eval-e2e-root-");
     const inputs = await writeInputs();

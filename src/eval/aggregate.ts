@@ -7,9 +7,18 @@ import type { BatchProjectRecord, BatchRecord, BatchRunRecord } from "./batch";
 import type { EvalDeps } from "./deps";
 import type { Gold, PrelabelVerdict, ReviewVerdict } from "./gold";
 import { preFingerprint } from "./gold";
+import { isPlainObject } from "./json";
 import { sampleKey, type Manifest } from "./manifest";
 
 export type Conclusion = "accept" | "reject" | "needs_human" | "incomplete" | "uncertain";
+
+export const CONCLUSION_LABELS: Record<Conclusion, string> = {
+  accept: "接受",
+  reject: "驳回",
+  needs_human: "需人介入",
+  incomplete: "未完成",
+  uncertain: "不确定",
+};
 
 export interface SampleResult {
   projectId: string;
@@ -115,10 +124,6 @@ const INCOMPLETE_REASONS: Partial<Record<NonNullable<TaskState["taskStopReason"]
   infrastructure_error: "基础设施错误",
   budget_exhausted: "预算耗尽",
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function failure(
   code: AggregateError["code"],
@@ -250,7 +255,7 @@ function readEvents(text: string): Result<Event[], string> {
     if (line.trim().length === 0) continue;
     try {
       const parsed = JSON.parse(line) as unknown;
-      if (!isRecord(parsed) || typeof parsed.kind !== "string") {
+      if (!isPlainObject(parsed) || typeof parsed.kind !== "string") {
         return { ok: false, error: `事件第 ${index + 1} 行缺少 kind` };
       }
       events.push(parsed as unknown as Event);
@@ -400,7 +405,7 @@ async function readRunFacts(
   let snapshot: RunState;
   try {
     const parsed = JSON.parse(snapshotText) as unknown;
-    if (!isRecord(parsed) || !Array.isArray(parsed.taskOrder) || !isRecord(parsed.tasks)) {
+    if (!isPlainObject(parsed) || !Array.isArray(parsed.taskOrder) || !isPlainObject(parsed.tasks)) {
       return failure("read_failed", `工程 ${project.projectId} 的快照结构不合法`);
     }
     snapshot = parsed as unknown as RunState;
@@ -422,7 +427,7 @@ async function readRunFacts(
   return { ok: true, value: collectFacts(events.value, snapshot, run, cloneRoot) };
 }
 
-function pickSampleRun(project: BatchProjectRecord): BatchRunRecord | undefined {
+function latestRunOf(project: BatchProjectRecord): BatchRunRecord | undefined {
   return project.runs.at(-1);
 }
 
@@ -464,7 +469,7 @@ export async function aggregateBatch(
   const infrastructure: InfrastructureEntry[] = [];
 
   for (const project of input.record.projects) {
-    const run = pickSampleRun(project);
+    const run = latestRunOf(project);
     projectRuns.set(project.projectId, run);
     if (run === undefined) {
       infrastructure.push({ projectId: project.projectId, runId: null, message: "工程未运行" });
@@ -577,7 +582,7 @@ export async function aggregateBatch(
     for (const sample of samples) {
       if (sample.conclusion !== "accept") continue;
       const project = input.record.projects.find((item) => item.projectId === sample.projectId);
-      const run = project === undefined ? undefined : pickSampleRun(project);
+      const run = project === undefined ? undefined : latestRunOf(project);
       const facts = projectFacts.get(sample.projectId);
       const task = facts?.tasks.get(sample.file);
       if (run === undefined || facts === null || task === undefined) continue;

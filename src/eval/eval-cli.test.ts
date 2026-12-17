@@ -174,6 +174,10 @@ describe("eval: 参数闸门", () => {
     stderr = "";
     expect(await runEvalCommand([...args(inputs), "extra"], d)).toBe(2);
     expect(stderr).toContain("多余的参数");
+
+    stderr = "";
+    expect(await runEvalCommand(args(inputs, ["--only", "--batch", "b"]), d)).toBe(2);
+    expect(stderr).toContain("--only");
   });
 });
 

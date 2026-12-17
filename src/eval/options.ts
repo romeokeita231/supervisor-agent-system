@@ -8,6 +8,7 @@ export interface EvalOptions {
   budgetTokens: number;
   batchId: string;
   only: string[];
+  recompute: boolean;
 }
 
 export type EvalOptionsError = { code: "invalid_arguments"; message: string };
@@ -33,6 +34,7 @@ export function resolveEvalOptions(
   let goldPath: string | undefined;
   let budgetTokens: number | undefined;
   let batchId: string | undefined;
+  let recompute = false;
   const only: string[] = [];
 
   const assign = (name: string, value: string | undefined): Result<void, EvalOptionsError> => {
@@ -75,13 +77,16 @@ export function resolveEvalOptions(
       if (!assigned.ok) return assigned;
       continue;
     }
+    if (arg === "--recompute") {
+      recompute = true;
+      continue;
+    }
     if (arg.startsWith("--")) {
       const name = arg.slice(2);
       const next = argv.at(index + 1);
-      if (next !== undefined && !next.startsWith("--")) {
-        index += 1;
-      }
-      const assigned = assign(name, next);
+      const value = next !== undefined && !next.startsWith("--") ? next : undefined;
+      if (value !== undefined) index += 1;
+      const assigned = assign(name, value);
       if (!assigned.ok) return assigned;
       continue;
     }
@@ -98,6 +103,9 @@ export function resolveEvalOptions(
     return invalid("缺少必填参数: --gold");
   }
   if (budgetTokens === undefined) return invalid("缺少必填参数: --budget-tokens");
+  if (recompute && only.length > 0) {
+    return invalid("--recompute 不能与 --only 同时使用");
+  }
   const resolvedBatchId = batchId ?? defaultBatchId(now);
   if (!isValidBatchId(resolvedBatchId)) {
     return invalid(
@@ -113,6 +121,7 @@ export function resolveEvalOptions(
       budgetTokens,
       batchId: resolvedBatchId,
       only,
+      recompute,
     },
   };
 }

@@ -140,11 +140,15 @@ export async function runEvalCommand(
       );
       return 2;
     }
-    if (opts.only.length === 0) {
+    if (!opts.recompute && opts.only.length === 0) {
       process.stderr.write("eval 参数错误: 批次已存在，重跑必须用 --only 指定工程\n");
       return 2;
     }
   } else {
+    if (opts.recompute) {
+      process.stderr.write("eval 参数错误: 批次不存在，无法重算报告\n");
+      return 2;
+    }
     const commit = await deps.repoCommit();
     if (!commit.ok) {
       process.stderr.write(`eval 批次失败: 无法读取本仓库提交: ${commit.error.message}\n`);
@@ -165,23 +169,35 @@ export async function runEvalCommand(
 
   record.only = [...new Set([...record.only, ...opts.only])];
 
-  const ran = await runBatchProjects(
-    deps,
-    {
-      manifest: manifest.value,
-      only: opts.only,
-      budgetTokens: opts.budgetTokens,
-      skip: gold.value.samples
-        .filter((sample) => sample.pre.verdict === "uncertain")
-        .map((sample) => ({ projectId: sample.projectId, file: sample.file })),
-    },
-    record,
-  );
+  if (!opts.recompute) {
+    const initialWrite = await writeBatchRecord(deps.evalRoot, record);
+    if (!initialWrite.ok) {
+      process.stderr.write(`eval 批次写入失败: ${initialWrite.error.message}\n`);
+      return 2;
+    }
+  }
 
-  const written = await writeBatchRecord(deps.evalRoot, ran);
-  if (!written.ok) {
-    process.stderr.write(`eval 批次写入失败: ${written.error.message}\n`);
-    return 2;
+  const ran = opts.recompute
+    ? record
+    : await runBatchProjects(
+        deps,
+        {
+          manifest: manifest.value,
+          only: opts.only,
+          budgetTokens: opts.budgetTokens,
+          skip: gold.value.samples
+            .filter((sample) => sample.pre.verdict === "uncertain")
+            .map((sample) => ({ projectId: sample.projectId, file: sample.file })),
+        },
+        record,
+      );
+
+  if (!opts.recompute) {
+    const written = await writeBatchRecord(deps.evalRoot, ran);
+    if (!written.ok) {
+      process.stderr.write(`eval 批次写入失败: ${written.error.message}\n`);
+      return 2;
+    }
   }
 
   const aggregated = await aggregateBatch(deps, {

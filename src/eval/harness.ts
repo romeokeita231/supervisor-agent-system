@@ -1,24 +1,16 @@
-import { rm, stat } from "node:fs/promises";
+import { mkdir, rm, stat } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 import type { CommandSpec, Diagnostic } from "../contracts/diagnostic";
-import type { CommandRunner, WorkerPort, WorkspacePort } from "../contracts/ports";
 import type { Result } from "../contracts/result";
 import { createFileStateStore } from "../control/state";
 import { runSupervisor } from "../control/supervisor";
-import type { Verifier } from "../control/verifier-mech";
 import { runIntake } from "../jobs/intake";
 import type { BatchRecord, BatchRunRecord } from "./batch";
 import { commandSpec } from "./command";
 import type { EvalDeps } from "./deps";
 import type { Manifest, ManifestProject, ManifestSample } from "./manifest";
 
-export interface HarnessDeps extends EvalDeps {
-  runner: CommandRunner;
-  workspace: WorkspacePort;
-  worker: WorkerPort;
-  verifiers: Verifier[];
-  newRunId: () => string;
-}
+export type HarnessDeps = EvalDeps;
 
 export interface BatchRunInput {
   manifest: Manifest;
@@ -28,8 +20,8 @@ export interface BatchRunInput {
   skip: Array<{ projectId: string; file: string }>;
 }
 
-const TASK_COMMAND_TIMEOUT_MS = 120_000;
-const SETUP_COMMAND_TIMEOUT_MS = 1_800_000;
+export const PROJECT_COMMAND_TIMEOUT_MS = 300_000;
+export const SETUP_COMMAND_TIMEOUT_MS = 1_800_000;
 
 function displayPath(path: string): string {
   return path.split(sep).join("/");
@@ -118,6 +110,7 @@ async function ensureClone(
     await rm(cloneRoot, { recursive: true, force: true });
   }
 
+  await mkdir(deps.evalRoot, { recursive: true });
   const cloned = await runGit(
     deps,
     deps.evalRoot,
@@ -230,12 +223,12 @@ async function runProject(
 
   const cloned = await ensureClone(deps, project, cloneRoot);
   if (!cloned.ok) return infra(cloned.error);
-  process.stdout.write(`工程 ${project.projectId}: ${cloned.value.reused ? "复用克隆" : "重新克隆"}\n`);
+  deps.log?.(`工程 ${project.projectId}: ${cloned.value.reused ? "复用克隆" : "重新克隆"}`);
 
   const setup = await runSetup(deps, project, cloneRoot);
   if (!setup.ok) return infra(setup.error);
 
-  const command = commandSpec(project.command, cloneRoot, undefined, TASK_COMMAND_TIMEOUT_MS);
+  const command = commandSpec(project.command, cloneRoot, undefined, PROJECT_COMMAND_TIMEOUT_MS);
   const prechecked = await precheckBaseline(deps, project, cloneRoot, command);
   if (!prechecked.ok) return infra(prechecked.error);
 
@@ -268,8 +261,8 @@ async function runProject(
     return infra(`supervisor 失败 [${outcome.error.code}]: ${outcome.error.message}`);
   }
 
-  process.stdout.write(
-    `工程 ${project.projectId}: run ${runId} ${outcome.value.status} (${outcome.value.stopReason})\n`,
+  deps.log?.(
+    `工程 ${project.projectId}: run ${runId} ${outcome.value.status} (${outcome.value.stopReason})`,
   );
   const counts = outcome.value.counts;
   return {

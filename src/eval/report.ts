@@ -2,6 +2,7 @@ import { mkdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Result } from "../contracts/result";
 import type { AggregateResult, Metrics, Ratio, SampleResult } from "./aggregate";
+import { CONCLUSION_LABELS } from "./aggregate";
 import { batchDir, type BatchRecord } from "./batch";
 
 export const SUMMARY_SCHEMA_VERSION = 1;
@@ -52,18 +53,7 @@ function ratioText(ratio: Ratio): string {
 }
 
 function conclusionLabel(sample: SampleResult): string {
-  switch (sample.conclusion) {
-    case "accept":
-      return "接受";
-    case "reject":
-      return "驳回";
-    case "needs_human":
-      return "需人介入";
-    case "uncertain":
-      return "不确定";
-    default:
-      return "未完成";
-  }
+  return CONCLUSION_LABELS[sample.conclusion];
 }
 
 function prelabelLabel(sample: SampleResult): string {

@@ -1,7 +1,7 @@
 import type { Result } from "../contracts/result";
 import { canonicalJson, sha256 } from "./hash";
+import { isNonEmptyString, isPlainObject } from "./json";
 import {
-  isPlainObject,
   manifestSampleKeys,
   sampleKey,
   type EvalValidationError,
@@ -42,10 +42,6 @@ export interface Gold {
 
 const PRELABEL_VERDICTS: readonly PrelabelVerdict[] = ["accept", "reject", "uncertain"];
 const REVIEW_VERDICTS: readonly ReviewVerdict[] = ["correct", "false_accept"];
-
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === "string" && value.trim().length > 0;
-}
 
 function readIdentity(
   value: Record<string, unknown>,

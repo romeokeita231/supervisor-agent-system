@@ -20,4 +20,6 @@ export interface EvalDeps {
   worker: WorkerPort;
   verifiers: Verifier[];
   newRunId: () => string;
+  /** 编排进度输出；CLI 装配时接 stdout，测试可省略。 */
+  log?: (message: string) => void;
 }

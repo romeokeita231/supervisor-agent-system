@@ -126,6 +126,20 @@ describe("harness: 克隆与预检", () => {
     expect(record.projects[0]!.runs[0]!.outcome).toBe("completed");
   });
 
+  it("评估根目录尚不存在时先建目录再克隆", async () => {
+    const base = await evalRootDir();
+    const evalRoot = join(base, "nested", "eval");
+    const manifest = manifestOf([projectJson("p1", ["src/a.ts"])]);
+
+    const record = await runBatchProjects(
+      deps(evalRoot, { projects: manifest }),
+      { manifest, only: [], budgetTokens: 1_000, skip: [] },
+      batchRecordOf(manifest),
+    );
+
+    expect(record.projects[0]!.runs[0]!.outcome).toBe("completed");
+  });
+
   it("HEAD 与清单 commit 不同时删除并重新克隆", async () => {
     const evalRoot = await evalRootDir();
     const manifest = manifestOf([projectJson("p1", ["src/a.ts"])]);
