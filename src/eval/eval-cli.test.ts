@@ -3,7 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BatchRecord } from "./batch";
-import { runEvalCommand, type EvalDeps } from "./eval-cli";
+import type { EvalDeps } from "./deps";
+import { FakeEvalRunner, FakeWorker, FakeWorkspace, verifierChain } from "./fakes";
+import { runEvalCommand } from "./eval-cli";
 
 const COMMIT = "c".repeat(40);
 const REPO_COMMIT = "d".repeat(40);
@@ -38,10 +40,32 @@ async function tempDir(prefix: string): Promise<string> {
 }
 
 function deps(evalRoot: string): EvalDeps {
+  let runSeq = 0;
   return {
     now: () => NOW,
     evalRoot,
     repoCommit: async () => ({ ok: true, value: REPO_COMMIT }),
+    lookupCommits: async ({ patchIds }) => ({
+      ok: true,
+      value: new Map(patchIds.map((patchId, index) => [patchId, `commit-${index + 1}`])),
+    }),
+    runner: new FakeEvalRunner({
+      diagnostics: (cwd) =>
+        cwd.includes("repos")
+          ? [
+              "src/a.ts(1,1): error TS2322: 类型不匹配",
+              "src/b.ts(1,1): error TS2322: 类型不匹配",
+              "",
+            ].join("\n")
+          : "",
+    }),
+    workspace: new FakeWorkspace(),
+    worker: new FakeWorker(),
+    verifiers: verifierChain(),
+    newRunId: () => {
+      runSeq += 1;
+      return `run-${runSeq}`;
+    },
   };
 }
 
@@ -198,7 +222,13 @@ describe("eval: 批次记录", () => {
     expect(record.gold.sha256).toMatch(/^sha256:[0-9a-f]{64}$/);
     expect(record.samples.map((item) => item.file)).toEqual(["src/a.ts", "src/b.ts"]);
     expect(record.samples.every((item) => /^sha256:[0-9a-f]{64}$/.test(item.preSha256))).toBe(true);
-    expect(record.projects).toEqual([{ projectId: "sra2", commit: COMMIT, runs: [] }]);
+    expect(
+      record.projects.map((project) => ({
+        projectId: project.projectId,
+        commit: project.commit,
+        runs: project.runs.length,
+      })),
+    ).toEqual([{ projectId: "sra2", commit: COMMIT, runs: 1 }]);
     expect(stdout).toContain("批次记录");
   });
 

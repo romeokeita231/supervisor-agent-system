@@ -197,11 +197,3 @@ export function parseGold(text: string, manifest: Manifest): Result<Gold, EvalVa
   }
   return { ok: true, value: { schemaVersion: GOLD_SCHEMA_VERSION, samples } };
 }
-
-export function goldByKey(gold: Gold): Map<string, GoldSample> {
-  const map = new Map<string, GoldSample>();
-  for (const sample of gold.samples) {
-    map.set(sampleKey(sample.projectId, sample.commit, sample.file), sample);
-  }
-  return map;
-}

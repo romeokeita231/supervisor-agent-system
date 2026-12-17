@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import type { Result } from "../contracts/result";
+import { aggregateBatch } from "./aggregate";
 import {
   BATCH_SCHEMA_VERSION,
   batchRecordExists,
@@ -9,18 +10,12 @@ import {
   type BatchProjectRecord,
   type BatchRecord,
 } from "./batch";
+import type { EvalDeps } from "./deps";
 import { parseGold, preFingerprint, type Gold } from "./gold";
+import { runBatchProjects } from "./harness";
 import { sha256 } from "./hash";
 import { manifestSampleKeys, parseManifest, sampleKey, type Manifest } from "./manifest";
 import { resolveEvalOptions } from "./options";
-
-export type RepoCommitError = { message: string };
-
-export interface EvalDeps {
-  now: () => Date;
-  evalRoot: string;
-  repoCommit: () => Promise<Result<string, RepoCommitError>>;
-}
 
 async function readText(path: string): Promise<Result<string, string>> {
   try {
@@ -169,11 +164,40 @@ export async function runEvalCommand(
 
   record.only = [...new Set([...record.only, ...opts.only])];
 
-  const written = await writeBatchRecord(deps.evalRoot, record);
+  const ran = await runBatchProjects(
+    deps,
+    {
+      manifest: manifest.value,
+      only: opts.only,
+      budgetTokens: opts.budgetTokens,
+      skip: gold.value.samples
+        .filter((sample) => sample.pre.verdict === "uncertain")
+        .map((sample) => ({ projectId: sample.projectId, file: sample.file })),
+    },
+    record,
+  );
+
+  const written = await writeBatchRecord(deps.evalRoot, ran);
   if (!written.ok) {
     process.stderr.write(`eval 批次写入失败: ${written.error.message}\n`);
     return 2;
   }
+
+  const aggregated = await aggregateBatch(deps, {
+    manifest: manifest.value,
+    gold: gold.value,
+    record: ran,
+  });
+  if (!aggregated.ok) {
+    process.stderr.write(
+      `eval 聚合失败 [${aggregated.error.code}]: ${aggregated.error.message}\n`,
+    );
+    return 2;
+  }
+
+  process.stdout.write(
+    `有效样本: ${aggregated.value.metrics.validSamples}，接受 ${aggregated.value.metrics.accepted}，驳回 ${aggregated.value.metrics.rejected}，需人介入 ${aggregated.value.metrics.needsHuman}，未完成 ${aggregated.value.metrics.incomplete}\n`,
+  );
 
   process.stdout.write(`批次记录: ${batchRecordPath(deps.evalRoot, opts.batchId)}\n`);
   process.stdout.write(

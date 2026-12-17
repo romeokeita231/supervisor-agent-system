@@ -66,10 +66,6 @@ export function batchRecordPath(evalRoot: string, batchId: string): string {
   return join(batchDir(evalRoot, batchId), "batch.json");
 }
 
-export function latestRun(project: BatchProjectRecord): BatchRunRecord | undefined {
-  return project.runs.at(-1);
-}
-
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
