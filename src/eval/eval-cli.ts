@@ -14,8 +14,9 @@ import type { EvalDeps } from "./deps";
 import { parseGold, preFingerprint, type Gold } from "./gold";
 import { runBatchProjects } from "./harness";
 import { sha256 } from "./hash";
-import { manifestSampleKeys, parseManifest, sampleKey, type Manifest } from "./manifest";
+import { parseManifest, sampleKey, type Manifest } from "./manifest";
 import { resolveEvalOptions } from "./options";
+import { writeReport } from "./report";
 
 async function readText(path: string): Promise<Result<string, string>> {
   try {
@@ -195,13 +196,17 @@ export async function runEvalCommand(
     return 2;
   }
 
-  process.stdout.write(
-    `有效样本: ${aggregated.value.metrics.validSamples}，接受 ${aggregated.value.metrics.accepted}，驳回 ${aggregated.value.metrics.rejected}，需人介入 ${aggregated.value.metrics.needsHuman}，未完成 ${aggregated.value.metrics.incomplete}\n`,
-  );
+  const report = await writeReport(deps.evalRoot, ran, aggregated.value, deps.now().toISOString());
+  if (!report.ok) {
+    process.stderr.write(`eval 报告写入失败: ${report.error.message}\n`);
+    return 2;
+  }
 
+  process.stdout.write(`报告: ${report.value.reportPath}\n`);
+  process.stdout.write(`汇总: ${report.value.summaryPath}\n`);
   process.stdout.write(`批次记录: ${batchRecordPath(deps.evalRoot, opts.batchId)}\n`);
   process.stdout.write(
-    `样本数: ${manifestSampleKeys(manifest.value).length}，工程数: ${manifest.value.projects.length}\n`,
+    `有效样本: ${aggregated.value.metrics.validSamples}，接受 ${aggregated.value.metrics.accepted}，驳回 ${aggregated.value.metrics.rejected}，需人介入 ${aggregated.value.metrics.needsHuman}，未完成 ${aggregated.value.metrics.incomplete}\n`,
   );
   return 0;
 }
