@@ -1,0 +1,183 @@
+import { readFile } from "node:fs/promises";
+import type { Result } from "../contracts/result";
+import {
+  BATCH_SCHEMA_VERSION,
+  batchRecordExists,
+  batchRecordPath,
+  readBatchRecord,
+  writeBatchRecord,
+  type BatchProjectRecord,
+  type BatchRecord,
+} from "./batch";
+import { parseGold, preFingerprint, type Gold } from "./gold";
+import { sha256 } from "./hash";
+import { manifestSampleKeys, parseManifest, sampleKey, type Manifest } from "./manifest";
+import { resolveEvalOptions } from "./options";
+
+export type RepoCommitError = { message: string };
+
+export interface EvalDeps {
+  now: () => Date;
+  evalRoot: string;
+  repoCommit: () => Promise<Result<string, RepoCommitError>>;
+}
+
+async function readText(path: string): Promise<Result<string, string>> {
+  try {
+    return { ok: true, value: await readFile(path, "utf8") };
+  } catch (error) {
+    return {
+      ok: false,
+      error: `读取文件失败 ${path}: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
+
+export function emptyBatchRecord(input: {
+  batchId: string;
+  createdAt: string;
+  repoCommit: string;
+  manifestPath: string;
+  manifestText: string;
+  goldPath: string;
+  goldText: string;
+  manifest: Manifest;
+  gold: Gold;
+}): BatchRecord {
+  const goldSamples = new Map(
+    input.gold.samples.map((sample) => [
+      sampleKey(sample.projectId, sample.commit, sample.file),
+      sample,
+    ]),
+  );
+  const samples = input.manifest.projects.flatMap((project) =>
+    project.samples.map((sample) => {
+      const key = sampleKey(project.projectId, project.commit, sample.file);
+      const goldSample = goldSamples.get(key)!;
+      return {
+        projectId: project.projectId,
+        commit: project.commit,
+        file: sample.file,
+        preSha256: preFingerprint(goldSample.pre),
+      };
+    }),
+  );
+  const projects: BatchProjectRecord[] = input.manifest.projects.map((project) => ({
+    projectId: project.projectId,
+    commit: project.commit,
+    runs: [],
+  }));
+  return {
+    schemaVersion: BATCH_SCHEMA_VERSION,
+    batchId: input.batchId,
+    createdAt: input.createdAt,
+    repoCommit: input.repoCommit,
+    manifest: { path: input.manifestPath, sha256: sha256(input.manifestText) },
+    gold: { path: input.goldPath, sha256: sha256(input.goldText) },
+    only: [],
+    samples,
+    projects,
+  };
+}
+
+export async function runEvalCommand(
+  argv: string[],
+  deps: EvalDeps,
+  processCwd: string = process.cwd(),
+): Promise<number> {
+  const options = resolveEvalOptions(argv, processCwd, deps.now());
+  if (!options.ok) {
+    process.stderr.write(`eval 参数错误: ${options.error.message}\n`);
+    return 2;
+  }
+  const opts = options.value;
+
+  const [manifestText, goldText] = await Promise.all([
+    readText(opts.manifestPath),
+    readText(opts.goldPath),
+  ]);
+  if (!manifestText.ok) {
+    process.stderr.write(`eval 校验失败: ${manifestText.error}\n`);
+    return 2;
+  }
+  if (!goldText.ok) {
+    process.stderr.write(`eval 校验失败: ${goldText.error}\n`);
+    return 2;
+  }
+
+  const manifest = parseManifest(manifestText.value);
+  if (!manifest.ok) {
+    process.stderr.write(`eval 清单校验失败:\n${manifest.error.messages.join("\n")}\n`);
+    return 2;
+  }
+  const gold = parseGold(goldText.value, manifest.value);
+  if (!gold.ok) {
+    process.stderr.write(`eval 金标准校验失败:\n${gold.error.messages.join("\n")}\n`);
+    return 2;
+  }
+
+  const projectIds = new Set(manifest.value.projects.map((project) => project.projectId));
+  const unknownOnly = opts.only.filter((projectId) => !projectIds.has(projectId));
+  if (unknownOnly.length > 0) {
+    process.stderr.write(`eval 参数错误: 清单中不存在工程 ${unknownOnly.join(", ")}\n`);
+    return 2;
+  }
+  if (new Set(opts.only).size !== opts.only.length) {
+    process.stderr.write("eval 参数错误: --only 工程标识重复\n");
+    return 2;
+  }
+
+  const existing = await batchRecordExists(deps.evalRoot, opts.batchId);
+  let record: BatchRecord;
+  if (existing) {
+    const loaded = await readBatchRecord(deps.evalRoot, opts.batchId);
+    if (!loaded.ok) {
+      process.stderr.write(`eval 批次读取失败: ${loaded.error.message}\n`);
+      return 2;
+    }
+    record = loaded.value;
+    const manifestHash = sha256(manifestText.value);
+    const goldHash = sha256(goldText.value);
+    if (record.manifest.sha256 !== manifestHash || record.gold.sha256 !== goldHash) {
+      process.stderr.write(
+        "eval 校验失败: 批次记录中的清单或金标准指纹与当前文件不一致，禁止在既有批次上继续\n",
+      );
+      return 2;
+    }
+    if (opts.only.length === 0) {
+      process.stderr.write("eval 参数错误: 批次已存在，重跑必须用 --only 指定工程\n");
+      return 2;
+    }
+  } else {
+    const commit = await deps.repoCommit();
+    if (!commit.ok) {
+      process.stderr.write(`eval 批次失败: 无法读取本仓库提交: ${commit.error.message}\n`);
+      return 2;
+    }
+    record = emptyBatchRecord({
+      batchId: opts.batchId,
+      createdAt: deps.now().toISOString(),
+      repoCommit: commit.value,
+      manifestPath: opts.manifestPath,
+      manifestText: manifestText.value,
+      goldPath: opts.goldPath,
+      goldText: goldText.value,
+      manifest: manifest.value,
+      gold: gold.value,
+    });
+  }
+
+  record.only = [...new Set([...record.only, ...opts.only])];
+
+  const written = await writeBatchRecord(deps.evalRoot, record);
+  if (!written.ok) {
+    process.stderr.write(`eval 批次写入失败: ${written.error.message}\n`);
+    return 2;
+  }
+
+  process.stdout.write(`批次记录: ${batchRecordPath(deps.evalRoot, opts.batchId)}\n`);
+  process.stdout.write(
+    `样本数: ${manifestSampleKeys(manifest.value).length}，工程数: ${manifest.value.projects.length}\n`,
+  );
+  return 0;
+}

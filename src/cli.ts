@@ -14,6 +14,7 @@ import { createVerifierMech, type Verifier } from "./control/verifier-mech";
 import { createVerifierScope } from "./control/verifier-scope";
 import { createNodeCommandRunner } from "./execution/runner";
 import { createGitWorkspace } from "./execution/workspace";
+import { runEvalCommand, type EvalDeps } from "./eval/eval-cli";
 import {
   createModelWorkerFromEnv,
   MODEL_ENV,
@@ -429,9 +430,41 @@ export async function runCommand(argv: string[], overrides: RunOverrides = {}): 
   return 2;
 }
 
+function createEvalDeps(): EvalDeps {
+  const runner = createNodeCommandRunner();
+  const cwd = process.cwd();
+  return {
+    now: () => new Date(),
+    evalRoot: join(cwd, ".supervisor", "eval"),
+    repoCommit: async () => {
+      const result = await runner.run({
+        command: "git",
+        args: ["rev-parse", "HEAD"],
+        cwd,
+      });
+      if (!result.ok) {
+        return { ok: false, error: { message: result.error.message } };
+      }
+      if (result.value.exitCode !== 0) {
+        return {
+          ok: false,
+          error: {
+            message:
+              result.value.stderr.trim() || `git rev-parse 退出码 ${result.value.exitCode}`,
+          },
+        };
+      }
+      return { ok: true, value: result.value.stdout.trim() };
+    },
+  };
+}
+
 export async function main(argv: string[]): Promise<number> {
   if (argv[0] === "run") {
     return runCommand(argv.slice(1));
+  }
+  if (argv[0] === "eval") {
+    return runEvalCommand(argv.slice(1), createEvalDeps());
   }
 
   const resolved = resolveOptions(argv, process.cwd());
