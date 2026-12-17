@@ -1,0 +1,11 @@
+#!/bin/sh
+# 本地快速闸门：提交前跑 typecheck + lint；完整验收仍由 CI 的 npm run check 承担。
+set -e
+
+changed=$(git diff --cached --name-only --diff-filter=ACMR -- '*.ts' '*.tsx' '*.js' '*.mjs' '*.cjs')
+if [ -z "$changed" ]; then
+  exit 0
+fi
+
+npm run typecheck
+npm run lint

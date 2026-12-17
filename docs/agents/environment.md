@@ -40,10 +40,13 @@ Toolchain facts this repo's agents keep rediscovering. Read before running shell
 - `--json` field names are lowercase (`assignees`, not `Assignees`). Run `gh issue view --json` with no value once to list valid fields.
 - `--json` and `--comments` are mutually exclusive; use one per call.
 - 改 issue/PR body 只用 `gh issue edit <n> --body-file <file>`，body 以 UTF-8 文件维护后原样提交。
+- `gh issue close/edit/comment` 一次只接受一个 issue 号：批量操作写循环逐个调用，不要传多个编号。
+- PowerShell 没有 `<<<`；here-string 通过管道喂给 `--body-file -`，例如 `$body | gh issue comment 78 --body-file -`。
 - 不要把 `gh ... --jq .body` 的输出存进变量再写回：PowerShell 把多行输出收成 `string[]`，写回时按空格拼接，换行全部丢失（issue #1 就是这样被压成单行的）。PS 5.1 的 `>` 还会写成 UTF-16，同样不可用。
 
 ## Validation
 
-- `npm run check` runs typecheck, lint, deadcode, and tests with a branch/line coverage gate on `src/control/supervisor.ts`; it is the only acceptance command.
+- `npm run check` runs typecheck, lint, deadcode, and tests with coverage gates: 100% on `src/control/supervisor.ts`, plus aggregate 85% statements / 80% branches on `src/eval/**`; it is the only acceptance command.
+- 仓库自带 `.githooks/pre-commit`（有 TS/JS 改动时跑 typecheck + lint）。每个 clone 执行一次 `npm run hooks:install` 启用；它只是快速闸门，完整验收仍以 `npm run check` 为准。
 - CI runs the same `npm run check` on `windows-latest` and `ubuntu-latest`. A test that depends on file permissions, path normalization, or rename-over-existing-file semantics must pass on both platforms.
 - `npm run test:ci` prints one dot per test instead of every test name; use it when only a pass/fail signal is needed.

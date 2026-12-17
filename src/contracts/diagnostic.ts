@@ -5,6 +5,7 @@ export interface CommandSpec {
   args: string[];
   cwd: string;
   timeoutMs?: number;
+  env?: Record<string, string>;
 }
 
 export interface Diagnostic {

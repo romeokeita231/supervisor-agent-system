@@ -29,6 +29,8 @@ export interface SupervisorConfig {
   maxAttemptsPerTask: number;
   maxConsecutiveSameError: number;
   budgetTokens?: number | null;
+  /** 只把列出的任务标识建成任务；未配置时把基线全部出错文件建成任务。 */
+  taskAllowlist?: readonly string[] | null;
 }
 
 export interface SupervisorDeps {
@@ -329,7 +331,10 @@ export async function runSupervisor(
       };
     }
 
-    const plans = groupByFile(intake.value.diagnostics);
+    const allPlans = groupByFile(intake.value.diagnostics);
+    const allowlist = deps.config.taskAllowlist;
+    const allowed = allowlist === undefined || allowlist === null ? null : new Set(allowlist);
+    const plans = allowed === null ? allPlans : allPlans.filter((plan) => allowed.has(plan.taskId));
     const tasks: Record<string, TaskState> = {};
     for (const plan of plans) {
       tasks[plan.taskId] = {
