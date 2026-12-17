@@ -13,6 +13,7 @@ export function createNodeCommandRunner(): CommandRunner {
           cwd: spec.cwd,
           shell: useShell,
           windowsHide: true,
+          ...(spec.env === undefined ? {} : { env: { ...process.env, ...spec.env } }),
         });
 
         let stdout = "";
