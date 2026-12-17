@@ -10,6 +10,7 @@
     "test:ci": "vitest run --reporter=dot",
     "test:coverage": "vitest run --coverage",
     "deadcode": "knip",
+    "hooks:install": "git config core.hooksPath .githooks",
     "check": "npm run typecheck && npm run lint && npm run deadcode && npm run test:coverage",
     "eval:collect": "tsx src/eval/collect.ts",
     "cli": "tsx src/cli.ts"

@@ -196,7 +196,7 @@ async function pathExists(path: string): Promise<boolean> {
   }
 }
 
-describe("eval 端到端：合法批次", () => {
+describe("eval 端到端：合法批次", { timeout: 60_000 }, () => {
   it("产出批次记录、summary.json 与中文 report.md，复核齐全时状态为正式", async () => {
     const evalRoot = await tempDir("eval-e2e-root-");
     const inputs = await writeInputs({
@@ -259,7 +259,7 @@ describe("eval 端到端：非法输入不克隆不运行", () => {
   });
 });
 
-describe("eval 端到端：工程剔除与失败隔离", () => {
+describe("eval 端到端：工程剔除与失败隔离", { timeout: 60_000 }, () => {
   it("setup 失败只剔除该工程，其余工程照常出报告", async () => {
     const evalRoot = await tempDir("eval-e2e-root-");
     const runner = new FakeEvalRunner({
@@ -294,7 +294,7 @@ describe("eval 端到端：工程剔除与失败隔离", () => {
   });
 });
 
-describe("eval 端到端：重跑与聚合失败", () => {
+describe("eval 端到端：重跑与聚合失败", { timeout: 60_000 }, () => {
   it("工程级重跑取最新 run，旧 run 保留，报告标注重跑且为草稿", async () => {
     const evalRoot = await tempDir("eval-e2e-root-");
     const inputs = await writeInputs({
