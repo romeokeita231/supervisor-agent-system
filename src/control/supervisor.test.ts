@@ -20,7 +20,7 @@ import type {
   WorkspacePort,
 } from "../contracts/ports";
 import type { Result } from "../contracts/result";
-import type { RunState, StateStore, StateStoreError } from "../contracts/state";
+import type { RunState, StateStore, StateStoreError, TaskState } from "../contracts/state";
 import type { Verdict, VerdictLayer, VerdictReason, VerifierOutcome } from "../contracts/verdict";
 import type { VerifyRequest, Verifier, VerifierError } from "./verifier-mech";
 import { runSupervisor, type SupervisorConfig, type SupervisorDeps } from "./supervisor";
@@ -2097,5 +2097,143 @@ describe("supervisor: 预算熔断", () => {
     expect(stopped.stopReason).toBe("queue_empty");
     expect(stopped.budget).toEqual({ limit: null, used: 120, estimated: false });
     expect(store.current.stopReason).toBe("queue_empty");
+  });
+});
+
+describe("supervisor: 任务筛选入口", () => {
+  const TASK_B = "src/b.ts";
+  const TWO_FILE_BASELINE = [
+    "src/a.ts(1,10): error TS2322: Type 'string' is not assignable to type 'number'.",
+    "src/b.ts(2,3): error TS2339: Property 'x' does not exist on type 'Y'.",
+    "",
+  ].join("\n");
+
+  function twoFileRunner(): FakeRunner {
+    return new FakeRunner((spec) =>
+      spec.cwd === repoRoot
+        ? { ok: true, value: { exitCode: 1, stdout: TWO_FILE_BASELINE, stderr: "" } }
+        : { ok: true, value: { exitCode: 0, stdout: "", stderr: "" } },
+    );
+  }
+
+  function pendingTask(taskId: string): TaskState {
+    return {
+      id: taskId,
+      plan: {
+        taskId,
+        files: [taskId],
+        targetDiagnostics: [{ file: taskId, line: 1, column: 1, code: "TS2322", message: "类型不匹配" }],
+      },
+      status: "pending",
+      attemptCount: 0,
+      consecutiveSameErrorCount: 0,
+      lastErrorSignature: null,
+      acceptedPatchIds: [],
+      taskStopReason: null,
+      feedback: [],
+    };
+  }
+
+  it("配置筛选后只有列出的文件建任务，其余文件不产生任务事件，基线仍全量", async () => {
+    const store = new FakeStore();
+
+    const result = await runSupervisor(
+      deps({
+        stateStore: store,
+        runner: twoFileRunner(),
+        config: { ...config(), taskAllowlist: [TASK_B] },
+      }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.counts).toEqual({ succeeded: 1, failed: 0, needsHuman: 0, pending: 0 });
+
+    const started = store.events.find((event) => event.kind === "run.started");
+    expect(started?.kind === "run.started" ? started.taskCount : null).toBe(1);
+    expect(store.current.taskOrder).toEqual([TASK_B]);
+    expect(store.current.baseline.diagnostics.map((item) => item.file)).toEqual([
+      TASK_ID,
+      TASK_B,
+    ]);
+    expect(store.current.baseline.errorCodes).toEqual(["TS2322", "TS2339"]);
+    expect(taskStartedEvents(store).map((event) => event.taskId)).toEqual([TASK_B]);
+    expect(taskFinishedEvents(store).map((event) => event.taskId)).toEqual([TASK_B]);
+  });
+
+  it("未配置筛选时把基线全部出错文件建成任务", async () => {
+    const store = new FakeStore();
+
+    const result = await runSupervisor(
+      deps({ stateStore: store, runner: twoFileRunner() }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.counts.succeeded).toBe(2);
+    expect(store.current.taskOrder).toEqual([TASK_ID, TASK_B]);
+  });
+
+  it("筛选里列出基线不存在的文件时该文件被忽略，其余任务照常", async () => {
+    const store = new FakeStore();
+
+    const result = await runSupervisor(
+      deps({
+        stateStore: store,
+        runner: twoFileRunner(),
+        config: { ...config(), taskAllowlist: [TASK_B, "src/ghost.ts"] },
+      }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(store.current.taskOrder).toEqual([TASK_B]);
+    expect(taskStartedEvents(store).map((event) => event.taskId)).toEqual([TASK_B]);
+  });
+
+  it("筛选结果为空时不开工任务，运行仍以 queue_empty 结束", async () => {
+    const store = new FakeStore();
+
+    const result = await runSupervisor(
+      deps({
+        stateStore: store,
+        runner: twoFileRunner(),
+        config: { ...config(), taskAllowlist: [] },
+      }),
+      input(),
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.status).toBe("succeeded");
+    expect(result.value.stopReason).toBe("queue_empty");
+    expect(taskStartedEvents(store)).toEqual([]);
+    expect(store.current.taskOrder).toEqual([]);
+  });
+
+  it("恢复运行不重新应用筛选，任务集以快照为准", async () => {
+    const store = new FakeStore();
+    store.current = {
+      ...emptyState(),
+      taskOrder: [TASK_ID, TASK_B],
+      tasks: { [TASK_ID]: pendingTask(TASK_ID), [TASK_B]: pendingTask(TASK_B) },
+    };
+
+    const result = await runSupervisor(
+      deps({
+        stateStore: store,
+        runner: twoFileRunner(),
+        config: { ...config(), taskAllowlist: [TASK_ID] },
+      }),
+      { ...input(), resume: true },
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(taskStartedEvents(store).map((event) => event.taskId)).toEqual([TASK_ID, TASK_B]);
+    expect(taskFinishedEvents(store).map((event) => event.taskId)).toEqual([TASK_ID, TASK_B]);
   });
 });
