@@ -49,3 +49,7 @@ If the concept you need isn't in the glossary yet, that's a signal: either you'r
 If your output contradicts an existing ADR, surface it explicitly rather than silently overriding:
 
 > _Contradicts ADR-0007 (event-sourced orders), but worth reopening because…_
+
+## Metric definitions live in ADRs
+
+指标口径（成功率、误驳回率、误接受率、复核覆盖率、花费、报告状态判定）只在 `docs/adr/` 中定义。issue 验收标准、`GLOSSARY.md` 与 `docs/roadmap.md` 只引用 ADR，不重述公式或门槛；发现两处口径不一致时，以 ADR 为准并修正另一处。

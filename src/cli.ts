@@ -444,12 +444,17 @@ function modelEnvProblem(requireModel: boolean): string | null {
   return null;
 }
 
-export async function main(argv: string[]): Promise<number> {
+export interface MainOverrides {
+  /** 测试用：注入 eval 子命令的端口装配。 */
+  evalDeps?: EvalDeps;
+}
+
+export async function main(argv: string[], overrides: MainOverrides = {}): Promise<number> {
   if (argv[0] === "run") {
     return runCommand(argv.slice(1));
   }
   if (argv[0] === "eval") {
-    return runEvalCommand(argv.slice(1), createEvalDeps());
+    return runEvalCommand(argv.slice(1), overrides.evalDeps ?? createEvalDeps());
   }
 
   const resolved = resolveOptions(argv, process.cwd());
