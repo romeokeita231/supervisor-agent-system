@@ -48,8 +48,23 @@ function aggregateOf(
     metrics,
     projects: [{ projectId: "p1", ...metrics }],
     infrastructure,
-    rerunProjects: [],
   };
+}
+
+function fullCorpusSamples(): SampleResult[] {
+  return [
+    sample(),
+    ...Array.from({ length: 25 }, (_, index) =>
+      sample({
+        file: `src/uncertain-${index}.ts`,
+        prelabel: "uncertain",
+        conclusion: "uncertain",
+        tokens: 0,
+        acceptedCommit: null,
+        review: null,
+      }),
+    ),
+  ];
 }
 
 function runRecord(runId: string): BatchRecord["projects"][number]["runs"][number] {
@@ -109,9 +124,25 @@ function summaryOf(aggregated: AggregateResult, status: "draft" | "baseline"): S
 
 describe("report: 状态判定", () => {
   it("覆盖全部有效样本、无剔除、无重跑且复核覆盖率 100% 时为正式", () => {
-    const aggregated = aggregateOf([sample(), sample({ file: "src/b.ts", prelabel: "uncertain", conclusion: "uncertain", tokens: 0, acceptedCommit: null, review: null })]);
+    expect(decideStatus(recordOf(), aggregateOf(fullCorpusSamples()))).toBe("baseline");
+  });
 
-    expect(decideStatus(recordOf(), aggregated)).toBe("baseline");
+  it("试跑批次（不足 26 个任务）即使复核齐全也为草稿", () => {
+    const aggregated = aggregateOf([
+      sample(),
+      ...Array.from({ length: 9 }, (_, index) =>
+        sample({
+          file: `src/trial-${index}.ts`,
+          prelabel: "uncertain",
+          conclusion: "uncertain",
+          tokens: 0,
+          acceptedCommit: null,
+          review: null,
+        }),
+      ),
+    ]);
+
+    expect(decideStatus(recordOf(), aggregated)).toBe("draft");
   });
 
   it("存在待复核样本时为草稿", () => {
@@ -208,11 +239,11 @@ describe("report: 渲染与落盘", () => {
   });
 
   it("正式批次报告标记正式，并标注重跑工程", async () => {
-    const aggregated = aggregateOf([sample()]);
+    const aggregated = aggregateOf(fullCorpusSamples());
     const summary = summaryOf(aggregated, "baseline");
     summary.projects[0]!.rerun = true;
 
-    const markdown = renderReport(summary, ["p1"]);
+    const markdown = renderReport(summary);
 
     expect(markdown).toContain("正式");
     expect(markdown).toContain("重跑过的工程：p1");

@@ -67,6 +67,12 @@ export function batchRecordPath(evalRoot: string, batchId: string): string {
   return join(batchDir(evalRoot, batchId), "batch.json");
 }
 
+export function rerunProjectIds(record: BatchRecord): string[] {
+  return record.projects
+    .filter((project) => project.runs.length > 1)
+    .map((project) => project.projectId);
+}
+
 function validateBatch(value: unknown, expectedBatchId: string): string | null {
   if (!isPlainObject(value)) return "批次记录不是 JSON 对象";
   if (value.schemaVersion !== BATCH_SCHEMA_VERSION) {

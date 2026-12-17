@@ -5,7 +5,7 @@ import { defaultBatchId, isValidBatchId } from "./batch";
 export interface EvalOptions {
   manifestPath: string;
   goldPath: string;
-  budgetTokens: number;
+  budgetTokens: number | null;
   batchId: string;
   only: string[];
   recompute: boolean;
@@ -102,7 +102,9 @@ export function resolveEvalOptions(
   if (goldPath === undefined || goldPath.trim().length === 0) {
     return invalid("缺少必填参数: --gold");
   }
-  if (budgetTokens === undefined) return invalid("缺少必填参数: --budget-tokens");
+  if (!recompute && budgetTokens === undefined) {
+    return invalid("缺少必填参数: --budget-tokens");
+  }
   if (recompute && only.length > 0) {
     return invalid("--recompute 不能与 --only 同时使用");
   }
@@ -118,7 +120,7 @@ export function resolveEvalOptions(
     value: {
       manifestPath: resolve(processCwd, manifestPath),
       goldPath: resolve(processCwd, goldPath),
-      budgetTokens,
+      budgetTokens: budgetTokens ?? null,
       batchId: resolvedBatchId,
       only,
       recompute,

@@ -42,6 +42,7 @@ export type EvalValidationError = {
 
 const COMMIT_PATTERN = /^[0-9a-f]{40}$/;
 const TS_CODE_PATTERN = /^TS\d+$/;
+const PROJECT_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
 
 export function sampleKey(projectId: string, commit: string, file: string): string {
   return `${projectId}@${commit}:${file}`;
@@ -151,6 +152,14 @@ function readProject(value: unknown, path: string, messages: string[]): Manifest
     return null;
   }
   const projectId = readString(value.projectId, `${path}.projectId`, messages);
+  if (
+    projectId.length > 0 &&
+    (!PROJECT_ID_PATTERN.test(projectId) || projectId === "." || projectId === "..")
+  ) {
+    messages.push(
+      `${path}.projectId 只能包含字母、数字、点、下划线、短横线，且不能是 . 或 ..，收到 ${JSON.stringify(projectId)}`,
+    );
+  }
   const repoUrl = readString(value.repoUrl, `${path}.repoUrl`, messages);
   const commit = readString(value.commit, `${path}.commit`, messages);
   if (commit.length > 0 && !COMMIT_PATTERN.test(commit)) {

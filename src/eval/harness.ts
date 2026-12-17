@@ -1,14 +1,14 @@
-import { mkdir, rm, stat } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 import type { CommandSpec, Diagnostic } from "../contracts/diagnostic";
 import type { Result } from "../contracts/result";
 import { createFileStateStore } from "../control/state";
 import { runSupervisor } from "../control/supervisor";
+import { commandSpec } from "../execution/command-line";
 import { runIntake } from "../jobs/intake";
 import type { BatchRecord, BatchRunRecord } from "./batch";
-import { commandSpec } from "./command";
 import type { EvalDeps } from "./deps";
 import type { Manifest, ManifestProject, ManifestSample } from "./manifest";
+import { ensureClone, PROJECT_COMMAND_TIMEOUT_MS, runSetupSteps } from "./project-prep";
 
 export type HarnessDeps = EvalDeps;
 
@@ -20,46 +20,12 @@ export interface BatchRunInput {
   skip: Array<{ projectId: string; file: string }>;
 }
 
-export const PROJECT_COMMAND_TIMEOUT_MS = 300_000;
-export const SETUP_COMMAND_TIMEOUT_MS = 1_800_000;
-
 function displayPath(path: string): string {
   return path.split(sep).join("/");
 }
 
 function relativeTo(evalRoot: string, path: string): string {
   return displayPath(relative(evalRoot, path));
-}
-
-async function pathExists(path: string): Promise<boolean> {
-  try {
-    await stat(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function tail(text: string): string {
-  const trimmed = text.trim();
-  if (trimmed.length === 0) return "（无输出）";
-  return trimmed.split(/\r?\n/).slice(-5).join(" | ");
-}
-
-async function runGit(
-  deps: HarnessDeps,
-  cwd: string,
-  args: string[],
-  label: string,
-): Promise<Result<string, string>> {
-  const result = await deps.runner.run({ command: "git", args, cwd });
-  if (!result.ok) {
-    return { ok: false, error: `${label}失败: ${result.error.message}` };
-  }
-  if (result.value.exitCode !== 0) {
-    return { ok: false, error: `${label}失败: ${tail(result.value.stderr)}` };
-  }
-  return { ok: true, value: result.value.stdout };
 }
 
 function sameSet(left: Set<string>, right: Set<string>): boolean {
@@ -97,68 +63,6 @@ export function baselineMismatches(
   return issues;
 }
 
-async function ensureClone(
-  deps: HarnessDeps,
-  project: ManifestProject,
-  cloneRoot: string,
-): Promise<Result<{ reused: boolean }, string>> {
-  if (await pathExists(cloneRoot)) {
-    const head = await runGit(deps, cloneRoot, ["rev-parse", "HEAD"], `读取 ${project.projectId} 的 HEAD`);
-    if (head.ok && head.value.trim() === project.commit) {
-      return { ok: true, value: { reused: true } };
-    }
-    await rm(cloneRoot, { recursive: true, force: true });
-  }
-
-  await mkdir(deps.evalRoot, { recursive: true });
-  const cloned = await runGit(
-    deps,
-    deps.evalRoot,
-    ["clone", "--depth", "1", "--no-checkout", project.repoUrl, cloneRoot],
-    `浅克隆 ${project.projectId}`,
-  );
-  if (!cloned.ok) return cloned;
-  const fetched = await runGit(
-    deps,
-    cloneRoot,
-    ["fetch", "--depth", "1", "origin", project.commit],
-    `拉取 ${project.projectId} 的固定 commit`,
-  );
-  if (!fetched.ok) return fetched;
-  const checkedOut = await runGit(
-    deps,
-    cloneRoot,
-    ["checkout", "--detach", "FETCH_HEAD"],
-    `检出 ${project.projectId} 的固定 commit`,
-  );
-  if (!checkedOut.ok) return checkedOut;
-  return { ok: true, value: { reused: false } };
-}
-
-async function runSetup(
-  deps: HarnessDeps,
-  project: ManifestProject,
-  cloneRoot: string,
-): Promise<Result<void, string>> {
-  for (const [index, step] of project.setup.entries()) {
-    const spec = commandSpec(step.command, cloneRoot, step.env, SETUP_COMMAND_TIMEOUT_MS);
-    const result = await deps.runner.run(spec);
-    if (!result.ok) {
-      return {
-        ok: false,
-        error: `setup[${index}] 执行失败: ${result.error.message}`,
-      };
-    }
-    if (result.value.exitCode !== 0) {
-      return {
-        ok: false,
-        error: `setup[${index}] 退出码 ${result.value.exitCode}: ${tail(result.value.stderr || result.value.stdout)}`,
-      };
-    }
-  }
-  return { ok: true, value: undefined };
-}
-
 async function precheckBaseline(
   deps: HarnessDeps,
   project: ManifestProject,
@@ -183,13 +87,29 @@ function emptyCounts() {
   return { succeeded: 0, failed: 0, needsHuman: 0, pending: 0 };
 }
 
+export interface RunArtifacts {
+  cloneRoot: string;
+  runsRoot: string;
+  eventsPath: string;
+  snapshotPath: string;
+}
+
+function runArtifacts(evalRoot: string, cloneRoot: string, runId: string): RunArtifacts {
+  const runsRoot = join(cloneRoot, ".supervisor", "runs");
+  return {
+    cloneRoot: relativeTo(evalRoot, cloneRoot),
+    runsRoot: relativeTo(evalRoot, runsRoot),
+    eventsPath: relativeTo(evalRoot, join(runsRoot, runId, "events.jsonl")),
+    snapshotPath: relativeTo(evalRoot, join(runsRoot, runId, "state.json")),
+  };
+}
+
 function infrastructureRun(input: {
   deps: HarnessDeps;
   evalRoot: string;
   runId: string;
   startedAt: string;
   cloneRoot: string;
-  runsRoot: string;
   message: string;
 }): BatchRunRecord {
   return {
@@ -201,10 +121,7 @@ function infrastructureRun(input: {
     counts: emptyCounts(),
     outcome: "infrastructure_error",
     message: input.message,
-    cloneRoot: relativeTo(input.evalRoot, input.cloneRoot),
-    runsRoot: relativeTo(input.evalRoot, input.runsRoot),
-    eventsPath: relativeTo(input.evalRoot, join(input.runsRoot, input.runId, "events.jsonl")),
-    snapshotPath: relativeTo(input.evalRoot, join(input.runsRoot, input.runId, "state.json")),
+    ...runArtifacts(input.evalRoot, input.cloneRoot, input.runId),
   };
 }
 
@@ -216,21 +133,23 @@ async function runProject(
 ): Promise<BatchRunRecord> {
   const runId = deps.newRunId();
   const startedAt = deps.now().toISOString();
-  const cloneRoot = join(deps.evalRoot, "repos", project.projectId);
-  const runsRoot = join(cloneRoot, ".supervisor", "runs");
-  const infra = (message: string): BatchRunRecord =>
-    infrastructureRun({ deps, evalRoot: deps.evalRoot, runId, startedAt, cloneRoot, runsRoot, message });
+  const infra = (cloneRoot: string, message: string): BatchRunRecord =>
+    infrastructureRun({ deps, evalRoot: deps.evalRoot, runId, startedAt, cloneRoot, message });
 
-  const cloned = await ensureClone(deps, project, cloneRoot);
-  if (!cloned.ok) return infra(cloned.error);
+  const cloned = await ensureClone(deps.runner, deps.evalRoot, project);
+  const cloneRoot = cloned.ok
+    ? cloned.value.cloneRoot
+    : join(deps.evalRoot, "repos", project.projectId);
+  if (!cloned.ok) return infra(cloneRoot, cloned.error);
   deps.log?.(`工程 ${project.projectId}: ${cloned.value.reused ? "复用克隆" : "重新克隆"}`);
 
-  const setup = await runSetup(deps, project, cloneRoot);
-  if (!setup.ok) return infra(setup.error);
+  const setup = await runSetupSteps(deps.runner, cloneRoot, project.setup);
+  if (!setup.ok) return infra(cloneRoot, setup.error);
 
+  const runsRoot = join(cloneRoot, ".supervisor", "runs");
   const command = commandSpec(project.command, cloneRoot, undefined, PROJECT_COMMAND_TIMEOUT_MS);
   const prechecked = await precheckBaseline(deps, project, cloneRoot, command);
-  if (!prechecked.ok) return infra(prechecked.error);
+  if (!prechecked.ok) return infra(cloneRoot, prechecked.error);
 
   const outcome = await runSupervisor(
     {
@@ -258,7 +177,7 @@ async function runProject(
   );
 
   if (!outcome.ok) {
-    return infra(`supervisor 失败 [${outcome.error.code}]: ${outcome.error.message}`);
+    return infra(cloneRoot, `supervisor 失败 [${outcome.error.code}]: ${outcome.error.message}`);
   }
 
   deps.log?.(
@@ -273,10 +192,7 @@ async function runProject(
     stopReason: outcome.value.stopReason,
     counts,
     outcome: "completed",
-    cloneRoot: relativeTo(deps.evalRoot, cloneRoot),
-    runsRoot: relativeTo(deps.evalRoot, runsRoot),
-    eventsPath: relativeTo(deps.evalRoot, join(runsRoot, runId, "events.jsonl")),
-    snapshotPath: relativeTo(deps.evalRoot, join(runsRoot, runId, "state.json")),
+    ...runArtifacts(deps.evalRoot, cloneRoot, runId),
   };
 }
 

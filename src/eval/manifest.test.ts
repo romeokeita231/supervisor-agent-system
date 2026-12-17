@@ -90,6 +90,13 @@ describe("manifest: 结构错误整批拒绝", () => {
     expect(messages.join("\n")).toContain("工程标识重复");
   });
 
+  it("工程标识只允许安全字符，避免越出评估根目录", () => {
+    for (const projectId of ["../escape", "a/b", ".", "..", "a b", "a\nb"]) {
+      const messages = messagesOf(manifest([project({ projectId })]));
+      expect(messages.join("\n")).toContain("projectId 只能包含");
+    }
+  });
+
   it("样本身份重复", () => {
     const messages = messagesOf(manifest([project({ samples: [sample(), sample()] })]));
     expect(messages.join("\n")).toContain("样本重复");

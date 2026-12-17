@@ -1,20 +1,19 @@
 import { randomUUID } from "node:crypto";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import type { CommandSpec } from "./contracts/diagnostic";
 import type { Autonomy } from "./contracts/ids";
 import type { CommandRunner, WorkerPort } from "./contracts/ports";
 import type { Result } from "./contracts/result";
-import { SCOPE_POLICIES } from "./control/guard";
-import { createFileStateStore } from "./control/state";
+import { SCOPE_POLICIES } from "./control/guard";import { createFileStateStore } from "./control/state";
 import { runSupervisor } from "./control/supervisor";
+import { isDirectRun } from "./direct-run";
 import { createVerifierIntent, INTENT_ENV, missingIntentEnvKeys } from "./control/verifier-intent";
 import { createVerifierMech, type Verifier } from "./control/verifier-mech";
 import { createVerifierScope } from "./control/verifier-scope";
 import { createNodeCommandRunner } from "./execution/runner";
 import { createGitWorkspace } from "./execution/workspace";
-import { splitCommandLine } from "./eval/command";
+import { splitCommandLine } from "./execution/command-line";
 import type { EvalDeps } from "./eval/deps";
 import { runEvalCommand } from "./eval/eval-cli";
 import { createCommitLookup, createRepoCommit } from "./eval/git-adapters";
@@ -418,6 +417,7 @@ function createEvalDeps(): EvalDeps {
     worker: createModelWorkerFromEnv(process.env),
     verifiers: createVerifierChain(runner),
     newRunId: () => randomUUID(),
+    validateRuntimeEnv: () => modelEnvProblem(true),
     log: (message: string) => {
       process.stdout.write(`${message}\n`);
     },
@@ -449,11 +449,6 @@ export async function main(argv: string[]): Promise<number> {
     return runCommand(argv.slice(1));
   }
   if (argv[0] === "eval") {
-    const problem = modelEnvProblem(true);
-    if (problem !== null) {
-      process.stderr.write(`${problem}\n`);
-      return 2;
-    }
     return runEvalCommand(argv.slice(1), createEvalDeps());
   }
 
@@ -493,17 +488,7 @@ export async function main(argv: string[]): Promise<number> {
   return 1;
 }
 
-function isDirectRun(): boolean {
-  const entry = process.argv.at(1);
-  if (entry === undefined) return false;
-  const entryPath = resolve(entry);
-  const modulePath = fileURLToPath(import.meta.url);
-  return process.platform === "win32"
-    ? entryPath.toLowerCase() === modulePath.toLowerCase()
-    : entryPath === modulePath;
-}
-
-if (isDirectRun()) {
+if (isDirectRun(import.meta.url)) {
   void main(process.argv.slice(2))
     .then((code) => {
       process.exitCode = code;

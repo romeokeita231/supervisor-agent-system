@@ -1,14 +1,13 @@
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import type { Diagnostic } from "../contracts/diagnostic";
 import type { CommandRunner } from "../contracts/ports";
 import type { Result } from "../contracts/result";
+import { isDirectRun } from "../direct-run";
+import { commandSpec } from "../execution/command-line";
 import { createNodeCommandRunner } from "../execution/runner";
 import { parseIntakeOutput } from "../jobs/intake";
-import { commandSpec } from "./command";
 import { GOLD_SCHEMA_VERSION, type Gold } from "./gold";
-import { PROJECT_COMMAND_TIMEOUT_MS, SETUP_COMMAND_TIMEOUT_MS } from "./harness";
 import {
   MANIFEST_SCHEMA_VERSION,
   parseManifest,
@@ -16,6 +15,7 @@ import {
   type ManifestSample,
   type SetupStep,
 } from "./manifest";
+import { ensureClone, PROJECT_COMMAND_TIMEOUT_MS, runSetupSteps } from "./project-prep";
 
 export const CORPUS_SOURCE_SCHEMA_VERSION = 1;
 
@@ -113,65 +113,17 @@ export function buildCorpus(
   };
 }
 
-async function runGit(
-  runner: CommandRunner,
-  cwd: string,
-  args: string[],
-  label: string,
-): Promise<Result<string, string>> {
-  const result = await runner.run({ command: "git", args, cwd });
-  if (!result.ok) return { ok: false, error: `${label}失败: ${result.error.message}` };
-  if (result.value.exitCode !== 0) {
-    return { ok: false, error: `${label}失败: ${result.value.stderr.trim()}` };
-  }
-  return { ok: true, value: result.value.stdout };
-}
-
 export async function collectProject(
   runner: CommandRunner,
   evalRoot: string,
   project: CorpusSourceProject,
 ): Promise<Result<CollectedProject, string>> {
-  const cloneRoot = join(evalRoot, "repos", project.projectId);
-  await mkdir(evalRoot, { recursive: true });
-  const head = await runGit(runner, cloneRoot, ["rev-parse", "HEAD"], `读取 ${project.projectId} 的 HEAD`);
-  const reuse = head.ok && head.value.trim() === project.commit;
-  if (!reuse) {
-    await rm(cloneRoot, { recursive: true, force: true });
-    const clone = await runGit(
-      runner,
-      evalRoot,
-      ["clone", "--depth", "1", "--no-checkout", project.repoUrl, cloneRoot],
-      `浅克隆 ${project.projectId}`,
-    );
-    if (!clone.ok) return clone;
-    const fetched = await runGit(
-      runner,
-      cloneRoot,
-      ["fetch", "--depth", "1", "origin", project.commit],
-      `拉取 ${project.projectId} 的固定 commit`,
-    );
-    if (!fetched.ok) return fetched;
-    const checkedOut = await runGit(
-      runner,
-      cloneRoot,
-      ["checkout", "--detach", "FETCH_HEAD"],
-      `检出 ${project.projectId} 的固定 commit`,
-    );
-    if (!checkedOut.ok) return checkedOut;
-  }
+  const cloned = await ensureClone(runner, evalRoot, project);
+  if (!cloned.ok) return cloned;
+  const { cloneRoot } = cloned.value;
 
-  for (const [index, step] of project.setup.entries()) {
-    const result = await runner.run(
-      commandSpec(step.command, cloneRoot, step.env, SETUP_COMMAND_TIMEOUT_MS),
-    );
-    if (!result.ok) {
-      return { ok: false, error: `setup[${index}] 执行失败: ${result.error.message}` };
-    }
-    if (result.value.exitCode !== 0) {
-      return { ok: false, error: `setup[${index}] 退出码 ${result.value.exitCode}` };
-    }
-  }
+  const setup = await runSetupSteps(runner, cloneRoot, project.setup);
+  if (!setup.ok) return setup;
 
   const command = commandSpec(project.command, cloneRoot, undefined, PROJECT_COMMAND_TIMEOUT_MS);
   const scanned = await runner.run(command);
@@ -264,17 +216,7 @@ export async function collectMain(
   return 0;
 }
 
-function isDirectRun(): boolean {
-  const entry = process.argv.at(1);
-  if (entry === undefined) return false;
-  const entryPath = resolve(entry);
-  const modulePath = fileURLToPath(import.meta.url);
-  return process.platform === "win32"
-    ? entryPath.toLowerCase() === modulePath.toLowerCase()
-    : entryPath === modulePath;
-}
-
-if (isDirectRun()) {
+if (isDirectRun(import.meta.url)) {
   void collectMain(process.argv.slice(2)).then((code) => {
     process.exitCode = code;
   });

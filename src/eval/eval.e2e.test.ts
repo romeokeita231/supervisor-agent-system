@@ -48,7 +48,7 @@ async function tempDir(prefix: string): Promise<string> {
   return dir;
 }
 
-function projectJson(projectId: string, file: string, setup: string[] = []) {
+function projectJson(projectId: string, files: string[], setup: string[] = []) {
   return {
     projectId,
     repoUrl: `https://github.com/example/${projectId}`,
@@ -56,24 +56,25 @@ function projectJson(projectId: string, file: string, setup: string[] = []) {
     command: "npx tsc --noEmit --pretty false",
     cwd: ".",
     setup: setup.map((command) => ({ command })),
-    samples: [
-      {
-        file,
-        targetDiagnostics: [{ line: 1, column: 1, code: "TS2322", message: "类型错误" }],
-      },
-    ],
+    samples: files.map((file) => ({
+      file,
+      targetDiagnostics: [{ line: 1, column: 1, code: "TS2322", message: "类型错误" }],
+    })),
   };
 }
 
+const P1_FILES = ["src/a.ts", ...Array.from({ length: 12 }, (_, index) => `src/p1-${index}.ts`)];
+const P2_FILES = ["src/b.ts", ...Array.from({ length: 12 }, (_, index) => `src/p2-${index}.ts`)];
+
 function manifestJson(
-  projects: Array<{ projectId: string; file: string; setup?: string[] }> = [
-    { projectId: "p1", file: "src/a.ts" },
-    { projectId: "p2", file: "src/b.ts" },
+  projects: Array<{ projectId: string; files: string[]; setup?: string[] }> = [
+    { projectId: "p1", files: ["src/a.ts"] },
+    { projectId: "p2", files: ["src/b.ts"] },
   ],
 ): string {
   return JSON.stringify({
     schemaVersion: 1,
-    projects: projects.map((item) => projectJson(item.projectId, item.file, item.setup)),
+    projects: projects.map((item) => projectJson(item.projectId, item.files, item.setup)),
   });
 }
 
@@ -128,9 +129,12 @@ function args(inputs: Inputs, extra: string[] = []): string[] {
 
 function projectDiagnostics(cwd: string): string {
   const normalized = cwd.replace(/\\/g, "/");
-  if (normalized.includes("repos/p1")) return "src/a.ts(1,1): error TS2322: 类型错误\n";
-  if (normalized.includes("repos/p2")) return "src/b.ts(1,1): error TS2322: 类型错误\n";
-  return "";
+  const files = normalized.includes("repos/p1")
+    ? P1_FILES
+    : normalized.includes("repos/p2")
+      ? P2_FILES
+      : [];
+  return files.map((file) => `${file}(1,1): error TS2322: 类型错误`).join("\n") + (files.length === 0 ? "" : "\n");
 }
 
 function deps(
@@ -141,6 +145,7 @@ function deps(
     worker?: FakeWorker;
     decide?: (req: VerifyRequest) => Decision;
     failCommitLookup?: boolean;
+    runtimeEnv?: string | null;
   } = {},
 ): EvalDeps {
   return {
@@ -162,6 +167,7 @@ function deps(
       runSeq += 1;
       return `run-${runSeq}`;
     },
+    validateRuntimeEnv: () => options.runtimeEnv ?? null,
   };
 }
 
@@ -193,7 +199,16 @@ async function pathExists(path: string): Promise<boolean> {
 describe("eval 端到端：合法批次", () => {
   it("产出批次记录、summary.json 与中文 report.md，复核齐全时状态为正式", async () => {
     const evalRoot = await tempDir("eval-e2e-root-");
-    const inputs = await writeInputs();
+    const inputs = await writeInputs({
+      manifest: manifestJson([
+        { projectId: "p1", files: P1_FILES },
+        { projectId: "p2", files: P2_FILES },
+      ]),
+      gold: goldJson([
+        ...P1_FILES.map((file) => ({ projectId: "p1", file, pre: "accept" as const, post: "correct" as const })),
+        ...P2_FILES.map((file) => ({ projectId: "p2", file, pre: "accept" as const, post: "correct" as const })),
+      ]),
+    });
 
     const code = await runEvalCommand(args(inputs, ["--batch", BATCH]), deps(evalRoot));
 
@@ -204,7 +219,8 @@ describe("eval 端到端：合法批次", () => {
 
     const summary = await summaryOf(evalRoot);
     expect(summary.status).toBe("baseline");
-    expect(summary.samples.map((sample) => sample.conclusion)).toEqual(["accept", "accept"]);
+    expect(summary.samples).toHaveLength(26);
+    expect(summary.samples.every((sample) => sample.conclusion === "accept")).toBe(true);
 
     const report = await readFile(join(evalRoot, "batches", BATCH, "report.md"), "utf8");
     expect(report).toContain("正式");
@@ -252,8 +268,8 @@ describe("eval 端到端：工程剔除与失败隔离", () => {
     });
     const inputs = await writeInputs({
       manifest: manifestJson([
-        { projectId: "p1", file: "src/a.ts", setup: ["npm ci"] },
-        { projectId: "p2", file: "src/b.ts" },
+        { projectId: "p1", files: ["src/a.ts"], setup: ["npm ci"] },
+        { projectId: "p2", files: ["src/b.ts"] },
       ]),
       gold: goldJson([
         { projectId: "p1", file: "src/a.ts", pre: "accept" },
@@ -345,6 +361,32 @@ describe("eval 端到端：重跑与聚合失败", () => {
     expect(code).toBe(0);
     expect(runner.calls).toEqual([]);
     expect(await readFile(reportPath, "utf8")).toBe(before);
+  });
+
+  it("--recompute 不要求预算参数，也不触发模型环境校验", async () => {
+    const evalRoot = await tempDir("eval-e2e-root-");
+    const inputs = await writeInputs();
+    expect(await runEvalCommand(args(inputs, ["--batch", BATCH]), deps(evalRoot))).toBe(0);
+
+    const code = await runEvalCommand(
+      ["--manifest", inputs.manifest, "--gold", inputs.gold, "--batch", BATCH, "--recompute"],
+      deps(evalRoot, { runtimeEnv: "缺少模型配置环境变量: X" }),
+    );
+
+    expect(code).toBe(0);
+  });
+
+  it("真正批跑时模型环境校验失败以退出码 2 终止", async () => {
+    const evalRoot = await tempDir("eval-e2e-root-");
+    const inputs = await writeInputs();
+
+    const code = await runEvalCommand(
+      args(inputs, ["--batch", BATCH]),
+      deps(evalRoot, { runtimeEnv: "缺少模型配置环境变量: X" }),
+    );
+
+    expect(code).toBe(2);
+    expect(stderr).toContain("环境校验失败");
   });
 
   it("--recompute 指向不存在的批次时退出码 2", async () => {

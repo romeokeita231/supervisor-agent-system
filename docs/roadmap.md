@@ -1,6 +1,6 @@
 # Roadmap
 
-> 控制面编排系统的里程碑路线图。M1–M4 已完成；M5 尚未开工。
+> 控制面编排系统的里程碑路线图。M1–M4 已完成；M5 实现完成，待真实语料试跑与首份基线。
 > 背景与已锁定决策见地图 [#1](https://github.com/romeokeita231/supervisor-agent-system/issues/1)。
 
 ## 里程碑

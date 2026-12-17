@@ -20,6 +20,8 @@ export interface EvalDeps {
   worker: WorkerPort;
   verifiers: Verifier[];
   newRunId: () => string;
+  /** 运行前校验真实模型/意图配置；重算报告不会调用。 */
+  validateRuntimeEnv?: () => string | null;
   /** 编排进度输出；CLI 装配时接 stdout，测试可省略。 */
   log?: (message: string) => void;
 }

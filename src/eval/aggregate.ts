@@ -85,7 +85,6 @@ export interface AggregateResult {
   metrics: Metrics;
   projects: ProjectMetrics[];
   infrastructure: InfrastructureEntry[];
-  rerunProjects: string[];
 }
 
 export type AggregateError = {
@@ -490,6 +489,7 @@ export async function aggregateBatch(
 
   const samples: SampleResult[] = [];
   const acceptedByRun = new Map<string, { cloneRoot: string; patchIds: string[] }>();
+  const acceptedBySample = new Map<number, string[]>();
 
   for (const project of input.manifest.projects) {
     const run = projectRuns.get(project.projectId);
@@ -548,6 +548,7 @@ export async function aggregateBatch(
       });
 
       if (mapped.conclusion === "accept" && task.acceptedPatchIds.length > 0) {
+        acceptedBySample.set(samples.length - 1, task.acceptedPatchIds);
         const bucket = acceptedByRun.get(run.runId) ?? {
           cloneRoot: join(deps.evalRoot, run.cloneRoot),
           patchIds: [],
@@ -579,14 +580,10 @@ export async function aggregateBatch(
       }
     }
 
-    for (const sample of samples) {
-      if (sample.conclusion !== "accept") continue;
-      const project = input.record.projects.find((item) => item.projectId === sample.projectId);
-      const run = project === undefined ? undefined : latestRunOf(project);
-      const facts = projectFacts.get(sample.projectId);
-      const task = facts?.tasks.get(sample.file);
-      if (run === undefined || facts === null || task === undefined) continue;
-      const commit = task.acceptedPatchIds
+    for (const [index, patchIds] of acceptedBySample) {
+      const sample = samples.at(index);
+      if (sample === undefined) continue;
+      const commit = patchIds
         .map((patchId) => commitByPatch.get(patchId))
         .find((value) => value !== undefined);
       if (commit === undefined) {
@@ -636,9 +633,6 @@ export async function aggregateBatch(
       metrics,
       projects: projectMetrics,
       infrastructure,
-      rerunProjects: input.record.projects
-        .filter((project) => project.runs.length > 1)
-        .map((project) => project.projectId),
     },
   };
 }

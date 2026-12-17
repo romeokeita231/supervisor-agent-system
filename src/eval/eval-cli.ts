@@ -169,30 +169,35 @@ export async function runEvalCommand(
 
   record.only = [...new Set([...record.only, ...opts.only])];
 
+  let ran = record;
   if (!opts.recompute) {
+    const problem = deps.validateRuntimeEnv?.() ?? null;
+    if (problem !== null) {
+      process.stderr.write(`eval 环境校验失败: ${problem}\n`);
+      return 2;
+    }
+    if (opts.budgetTokens === null) {
+      process.stderr.write("eval 参数错误: 缺少必填参数: --budget-tokens\n");
+      return 2;
+    }
     const initialWrite = await writeBatchRecord(deps.evalRoot, record);
     if (!initialWrite.ok) {
       process.stderr.write(`eval 批次写入失败: ${initialWrite.error.message}\n`);
       return 2;
     }
-  }
+    ran = await runBatchProjects(
+      deps,
+      {
+        manifest: manifest.value,
+        only: opts.only,
+        budgetTokens: opts.budgetTokens,
+        skip: gold.value.samples
+          .filter((sample) => sample.pre.verdict === "uncertain")
+          .map((sample) => ({ projectId: sample.projectId, file: sample.file })),
+      },
+      record,
+    );
 
-  const ran = opts.recompute
-    ? record
-    : await runBatchProjects(
-        deps,
-        {
-          manifest: manifest.value,
-          only: opts.only,
-          budgetTokens: opts.budgetTokens,
-          skip: gold.value.samples
-            .filter((sample) => sample.pre.verdict === "uncertain")
-            .map((sample) => ({ projectId: sample.projectId, file: sample.file })),
-        },
-        record,
-      );
-
-  if (!opts.recompute) {
     const written = await writeBatchRecord(deps.evalRoot, ran);
     if (!written.ok) {
       process.stderr.write(`eval 批次写入失败: ${written.error.message}\n`);

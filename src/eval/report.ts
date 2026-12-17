@@ -1,11 +1,14 @@
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Result } from "../contracts/result";
-import type { AggregateResult, Metrics, Ratio, SampleResult } from "./aggregate";
+import type { AggregateResult, Metrics, Ratio, ReviewCoverage, SampleResult } from "./aggregate";
 import { CONCLUSION_LABELS } from "./aggregate";
-import { batchDir, type BatchRecord } from "./batch";
+import { batchDir, rerunProjectIds, type BatchRecord } from "./batch";
 
 export const SUMMARY_SCHEMA_VERSION = 1;
+
+/** ADR 0010：正式基线必须覆盖全部 26 个任务，试跑（10 样本）天然为草稿。 */
+export const BASELINE_MIN_SAMPLES = 26;
 
 export type ReportStatus = "draft" | "baseline";
 
@@ -36,10 +39,11 @@ export function decideStatus(record: BatchRecord, aggregated: AggregateResult): 
     return latest !== undefined && latest.outcome === "completed";
   });
   const noIncomplete = aggregated.samples.every((sample) => sample.conclusion !== "incomplete");
-  const noRerun = record.only.length === 0 && record.projects.every((project) => project.runs.length <= 1);
+  const noRerun = record.only.length === 0 && rerunProjectIds(record).length === 0;
   const fullyReviewed = aggregated.metrics.reviewCoverage.value === 1;
   const noInfrastructure = aggregated.infrastructure.length === 0;
-  return allCompleted && noIncomplete && noRerun && fullyReviewed && noInfrastructure
+  const fullCorpus = aggregated.corpus.samples >= BASELINE_MIN_SAMPLES;
+  return allCompleted && noIncomplete && noRerun && fullyReviewed && noInfrastructure && fullCorpus
     ? "baseline"
     : "draft";
 }
@@ -67,11 +71,13 @@ function reviewLabel(sample: SampleResult): string {
   return sample.review === "correct" ? "接受正确" : "误接受";
 }
 
-function renderMetricsLines(metrics: Metrics, corpus: AggregateResult["corpus"]): string[] {
-  const coverage = metrics.reviewCoverage;
-  const coverageText = coverage.noAcceptSamples
+function coverageText(coverage: ReviewCoverage): string {
+  return coverage.noAcceptSamples
     ? "100.0%（无接受样本）"
     : `${percent(coverage.value)}（${coverage.reviewed} / ${coverage.accepted}）`;
+}
+
+function renderMetricsLines(metrics: Metrics, corpus: AggregateResult["corpus"]): string[] {
   return [
     `- 语料：${corpus.projects} 个工程 / ${corpus.samples} 个样本 / ${corpus.targetErrors} 个目标错误`,
     `- 有效样本：${metrics.validSamples}（接受 ${metrics.accepted} · 驳回 ${metrics.rejected} · 需人介入 ${metrics.needsHuman}）`,
@@ -81,13 +87,13 @@ function renderMetricsLines(metrics: Metrics, corpus: AggregateResult["corpus"])
     )} / ${metrics.validSamples}）`,
     `- 误驳回率：${percent(metrics.falseRejectRate.value)}（${ratioText(metrics.falseRejectRate)}）`,
     `- 误接受率：${percent(metrics.falseAcceptRate.value)}（${ratioText(metrics.falseAcceptRate)}）`,
-    `- 复核覆盖率：${coverageText}`,
+    `- 复核覆盖率：${coverageText(metrics.reviewCoverage)}`,
     `- 总花费：${metrics.tokens.total} token（含未完成与事故样本）；含估算用量样本占比 ${percent(metrics.tokens.estimatedRatio)}（${metrics.tokens.estimatedSamples} / ${metrics.tokens.samplesWithUsage}）`,
     `- 未完成样本：${metrics.incomplete}；不确定样本：${metrics.uncertain}`,
   ];
 }
 
-export function renderReport(summary: Summary, rerunProjects: string[]): string {
+export function renderReport(summary: Summary): string {
   const lines: string[] = [];
   lines.push("# M5 评估批次报告");
   lines.push("");
@@ -106,14 +112,10 @@ export function renderReport(summary: Summary, rerunProjects: string[]): string 
   );
   lines.push("|---|---|---|---|---|---|---|---|");
   for (const project of summary.projects) {
-    const coverage = project.metrics.reviewCoverage;
-    const coverageText = coverage.noAcceptSamples
-      ? "100.0%（无接受样本）"
-      : `${percent(coverage.value)}（${coverage.reviewed} / ${coverage.accepted}）`;
     const average =
       project.metrics.tokens.average === null ? "—" : `${Math.round(project.metrics.tokens.average)}`;
     lines.push(
-      `| ${project.projectId} | ${project.metrics.validSamples} | ${percent(project.metrics.successRate.value)} | ${average} | ${percent(project.metrics.falseRejectRate.value)} | ${percent(project.metrics.falseAcceptRate.value)} | ${coverageText} | ${project.rerun ? "是" : "否"} |`,
+      `| ${project.projectId} | ${project.metrics.validSamples} | ${percent(project.metrics.successRate.value)} | ${average} | ${percent(project.metrics.falseRejectRate.value)} | ${percent(project.metrics.falseAcceptRate.value)} | ${coverageText(project.metrics.reviewCoverage)} | ${project.rerun ? "是" : "否"} |`,
     );
   }
   lines.push("");
@@ -148,6 +150,9 @@ export function renderReport(summary: Summary, rerunProjects: string[]): string 
     lines.push(`- ${sample.projectId} · ${sample.file}：${sample.reason ?? "未完成"}`);
   }
   lines.push("");
+  const rerunProjects = summary.projects
+    .filter((project) => project.rerun)
+    .map((project) => project.projectId);
   if (rerunProjects.length > 0) {
     lines.push(`重跑过的工程：${rerunProjects.join("、")}`);
     lines.push("");
@@ -157,7 +162,7 @@ export function renderReport(summary: Summary, rerunProjects: string[]): string 
   lines.push(
     "- 系统结论四档：接受（任务成功）、驳回（尝试耗尽或同错两次）、需人介入（越界、可疑未决、意图未决、执行方阻塞）、未完成（基础设施错误、预算耗尽、未开跑）。",
   );
-  lines.push("- 有效样本 = 预标非不确定且结论属于被接受 / 驳回 / 需人介入；未完成与不确定样本不进任何比率分母。");
+  lines.push("- 有效样本 = 预标非不确定且结论属于接受 / 驳回 / 需人介入；未完成与不确定样本不进任何比率分母。");
   lines.push("- 成功率 = 接受 / 有效样本；误驳回率 = 预标应接受且被驳回 / 预标应接受且结论为接受或驳回；误接受率 = 复核误接受 / 已复核的接受样本。");
   lines.push("- 平均花费的分母与成功率一致；总花费含未完成与事故样本。逐尝试判定明细留在事件流水。");
   lines.push("");
@@ -170,9 +175,7 @@ export async function writeReport(
   aggregated: AggregateResult,
   generatedAt: string,
 ): Promise<Result<{ summaryPath: string; reportPath: string }, ReportError>> {
-  const rerunProjects = record.projects
-    .filter((project) => project.runs.length > 1)
-    .map((project) => project.projectId);
+  const rerunProjects = rerunProjectIds(record);
   const summary: Summary = {
     schemaVersion: SUMMARY_SCHEMA_VERSION,
     batchId: record.batchId,
@@ -198,7 +201,7 @@ export async function writeReport(
     await mkdir(dir, { recursive: true });
     await writeFile(tempSummary, `${JSON.stringify(summary, null, 2)}\n`, "utf8");
     await rename(tempSummary, summaryPath);
-    await writeFile(reportPath, renderReport(summary, rerunProjects), "utf8");
+    await writeFile(reportPath, renderReport(summary), "utf8");
     return { ok: true, value: { summaryPath, reportPath } };
   } catch (error) {
     return {
