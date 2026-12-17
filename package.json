@@ -11,6 +11,7 @@
     "test:coverage": "vitest run --coverage",
     "deadcode": "knip",
     "check": "npm run typecheck && npm run lint && npm run deadcode && npm run test:coverage",
+    "eval:collect": "tsx src/eval/collect.ts",
     "cli": "tsx src/cli.ts"
   },
   "devDependencies": {

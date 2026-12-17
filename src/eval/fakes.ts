@@ -19,7 +19,7 @@ import type { Verifier, VerifierError, VerifyRequest } from "../control/verifier
 
 export interface FakeRunnerOptions {
   /** 只有以克隆根（含 repos 段）为工作目录的项目命令才输出诊断。 */
-  diagnostics?: (cwd: string) => string;
+  diagnostics?: (cwd: string, spec: CommandSpec) => string;
   /** 命令字面量命中即失败，用于模拟 setup 失败。 */
   failingCommands?: string[];
   /** 仓库地址命中即模拟克隆失败。 */
@@ -74,7 +74,7 @@ export class FakeEvalRunner implements CommandRunner {
       return ok(1, "", `${joined} failed`);
     }
 
-    const stdout = this.options.diagnostics?.(spec.cwd) ?? "";
+    const stdout = this.options.diagnostics?.(spec.cwd, spec) ?? "";
     return ok(stdout.trim().length === 0 ? 0 : 2, stdout);
   }
 
